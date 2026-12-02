@@ -63,6 +63,13 @@ export class DeniedError extends WardlineError {
   }
 }
 
+function encodeContentB64(content: string | Uint8Array): string {
+  if (typeof content === "string") {
+    return Buffer.from(content, "utf8").toString("base64");
+  }
+  return Buffer.from(content).toString("base64");
+}
+
 export function encodeIpcFrame(req: Record<string, unknown>): Buffer {
   const body = Buffer.from(JSON.stringify(req), "utf8");
   if (body.length > MAX_IPC_FRAME_BYTES) {
@@ -103,10 +110,14 @@ export class WardlineClient {
     this.pipeName = pipeName;
   }
 
-  private async runJsonCli(cliArgs: string[]): Promise<Record<string, unknown>> {
+  protected async runJsonCli(cliArgs: string[]): Promise<Record<string, unknown>> {
     try {
       const { stdout } = await execFileAsync(this.wardlineBin, cliArgs);
-      return JSON.parse(stdout) as Record<string, unknown>;
+      const trimmed = stdout.trim();
+      if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        return JSON.parse(trimmed) as Record<string, unknown>;
+      }
+      return { status: "ok", output: trimmed };
     } catch (err: unknown) {
       const stdout = (err as { stdout?: unknown })?.stdout;
       if (typeof stdout === "string" && stdout.trim().length > 0) {
@@ -182,8 +193,35 @@ export class WardlineClient {
     return this.runJsonCli(cliArgs);
   }
 
+  async health(): Promise<GuardResponse> {
+    return unwrapCheckedResponse(await this.pipeRequest({ op: "health" }));
+  }
+
+  async learn(): Promise<GuardResponse> {
+    return unwrapCheckedResponse(await this.pipeRequest({ op: "capability_learn" }));
+  }
+
   async fsRead(path: string, maxBytes?: number): Promise<GuardResponse> {
-    const req: Record<string, unknown> = { type: "broker_file_read", path };
+    const req: Record<string, unknown> = { op: "broker_file_read", path };
+    if (maxBytes !== undefined) {
+      req.max_bytes = maxBytes;
+    }
+    return unwrapCheckedResponse(await this.pipeRequest(req));
+  }
+
+  async fsReadOpaque(
+    path: string,
+    allowedHosts: string[] = [],
+    allowFsWrite = false,
+    maxBytes?: number,
+  ): Promise<GuardResponse> {
+    const req: Record<string, unknown> = {
+      op: "broker_file_read",
+      path,
+      as_opaque_handle: true,
+      allowed_hosts: allowedHosts,
+      allow_fs_write: allowFsWrite,
+    };
     if (maxBytes !== undefined) {
       req.max_bytes = maxBytes;
     }
@@ -192,13 +230,13 @@ export class WardlineClient {
 
   async fsWrite(
     path: string,
-    content: string,
+    content: string | Uint8Array,
     options: { append?: boolean; approvalTicketId?: string } = {},
   ): Promise<GuardResponse> {
     const req: Record<string, unknown> = {
-      type: "broker_file_write",
+      op: "broker_file_write",
       path,
-      content,
+      content_b64: encodeContentB64(content),
       append: options.append ?? false,
     };
     if (options.approvalTicketId) {
@@ -207,8 +245,62 @@ export class WardlineClient {
     return unwrapCheckedResponse(await this.pipeRequest(req));
   }
 
-  async learn(): Promise<GuardResponse> {
-    return unwrapCheckedResponse(await this.pipeRequest({ type: "capability_learn" }));
+  async provenanceStatus(): Promise<GuardResponse> {
+    return unwrapCheckedResponse(await this.pipeRequest({ op: "provenance_status" }));
+  }
+
+  async sessionAdvancePhase(targetPhase: "setup" | "run" | string): Promise<GuardResponse> {
+    return unwrapCheckedResponse(
+      await this.pipeRequest({ op: "session_advance_phase", target_phase: targetPhase }),
+    );
+  }
+
+  async opaqueMint(
+    content: string | Uint8Array,
+    allowedHosts: string[] = [],
+    allowFsWrite = false,
+    ttlSecs?: number,
+  ): Promise<GuardResponse> {
+    const req: Record<string, unknown> = {
+      op: "opaque_mint",
+      content_b64: encodeContentB64(content),
+      allowed_hosts: allowedHosts,
+      allow_fs_write: allowFsWrite,
+    };
+    if (ttlSecs !== undefined) {
+      req.ttl_secs = ttlSecs;
+    }
+    return unwrapCheckedResponse(await this.pipeRequest(req));
+  }
+
+  async opaqueInspect(handle: string): Promise<GuardResponse> {
+    return unwrapCheckedResponse(
+      await this.pipeRequest({ op: "opaque_inspect", handle }),
+    );
+  }
+
+  async escrowBegin(label?: string): Promise<GuardResponse> {
+    const req: Record<string, unknown> = { op: "escrow_begin" };
+    if (label !== undefined) {
+      req.label = label;
+    }
+    return unwrapCheckedResponse(await this.pipeRequest(req));
+  }
+
+  async escrowStatus(): Promise<GuardResponse> {
+    return unwrapCheckedResponse(await this.pipeRequest({ op: "escrow_status" }));
+  }
+
+  async escrowCommit(approvalTicketId?: string): Promise<GuardResponse> {
+    const req: Record<string, unknown> = { op: "escrow_commit" };
+    if (approvalTicketId !== undefined) {
+      req.approval_ticket_id = approvalTicketId;
+    }
+    return unwrapCheckedResponse(await this.pipeRequest(req));
+  }
+
+  async escrowRollback(): Promise<GuardResponse> {
+    return unwrapCheckedResponse(await this.pipeRequest({ op: "escrow_rollback" }));
   }
 
   async auditStats(logPath = "wardline_audit.wlog"): Promise<Record<string, unknown>> {
@@ -229,15 +321,27 @@ export class WardlineClient {
     return this.runJsonCli(cliArgs);
   }
 
-  async approveList(store = "wardline_approvals.json"): Promise<Record<string, unknown>> {
-    return this.runJsonCli(["approve", "list", "--store", store, "--json"]);
+  async approveList(
+    store?: string,
+    stateDir = ".wardline",
+  ): Promise<Record<string, unknown>> {
+    const cliArgs = ["approve", "list", "--state-dir", stateDir, "--json"];
+    if (store) {
+      cliArgs.push("--store", store);
+    }
+    return this.runJsonCli(cliArgs);
   }
 
   async approveTicket(
     ticketId: string,
-    store = "wardline_approvals.json",
+    store?: string,
+    stateDir = ".wardline",
   ): Promise<Record<string, unknown>> {
-    return this.runJsonCli(["approve", "approve", "--store", store, "--ticket", ticketId, "--json"]);
+    const cliArgs = ["approve", "grant", "--state-dir", stateDir, "--ticket", ticketId];
+    if (store) {
+      cliArgs.push("--store", store);
+    }
+    return this.runJsonCli(cliArgs);
   }
 
   async panic(
