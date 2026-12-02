@@ -508,6 +508,7 @@ fn unix_open_no_follow_pair(
             .map_err(|_| PlatformError::Denied("embedded NUL in path".into()))
     }
 
+    #[allow(clippy::unnecessary_cast)]
     fn open_fd(cpath: &CString, flags: libc::c_int, mode: libc::mode_t, label: &Path) -> Result<RawFd, PlatformError> {
         let fd = unsafe {
             libc::open(
@@ -606,6 +607,7 @@ fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformEr
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
 fn clone_file_cow_impl(src: &Path, dst: &Path) -> Result<CowStrategy, PlatformError> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;

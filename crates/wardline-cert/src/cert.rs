@@ -51,7 +51,9 @@ pub struct CertAuthority {
 
 impl CertAuthority {
     pub fn generate() -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        rand::RngCore::fill_bytes(&mut OsRng, &mut *seed);
+        let signing_key = SigningKey::from_bytes(&seed);
         Self { signing_key }
     }
 
