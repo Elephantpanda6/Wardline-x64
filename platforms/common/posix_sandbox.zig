@@ -14,6 +14,7 @@ pub const PreExecContext = struct {
     parent_uid: u32,
     parent_gid: u32,
     sbpl_profile_z: ?[*:0]const u8,
+    timeout_ms: u32,
 };
 
 pub const PreExecResult = struct {
@@ -119,6 +120,17 @@ pub fn hardenProcessCommon(out_err: *u32) u32 {
             out_err.* = lastErrno();
             return @intFromEnum(common.WlStatusCode.acl);
         }
+    } else if (builtin.os.tag == .macos) {
+        // PT_DENY_ATTACH (31) blocks debugger attachment on macOS; ignore benign errors.
+        _ = c.ptrace(.DENY_ATTACH, 0, null, 0);
+    } else if (builtin.os.tag == .freebsd) {
+        const freebsd_ctl = struct {
+            extern "c" fn procctl(idtype: c_int, id: i64, cmd: c_int, data: ?*anyopaque) c_int;
+        };
+        const P_PID: c_int = 0;
+        const PROC_TRACE_CTL: c_int = 7;
+        var mode: c_int = 2; // PROC_TRACE_CTL_DISABLE
+        _ = freebsd_ctl.procctl(P_PID, @as(i64, c.getpid()), PROC_TRACE_CTL, &mode);
     }
     out_err.* = 0;
     return @intFromEnum(common.WlStatusCode.ok);
@@ -191,6 +203,18 @@ fn buildArgv(exe_z: [:0]const u8, cmdline: []const u8) !struct {
         var it = std.mem.splitScalar(u8, cmdline, 0);
         while (it.next()) |part| {
             const z = try dupeZ(part);
+            try owned.append(alloc, z);
+            try ptrs.append(alloc, z.ptr);
+        }
+    } else if (std.mem.eql(u8, cmdline, exe_z) or std.mem.eql(u8, std.mem.trim(u8, cmdline, "\""), exe_z)) {
+        try ptrs.append(alloc, exe_z.ptr);
+    } else if (cmdline.len > exe_z.len and std.mem.startsWith(u8, cmdline, exe_z) and (cmdline[exe_z.len] == ' ' or cmdline[exe_z.len] == '\t')) {
+        try ptrs.append(alloc, exe_z.ptr);
+        var it = std.mem.tokenizeAny(u8, cmdline[exe_z.len + 1 ..], " \t");
+        while (it.next()) |raw| {
+            const tok = std.mem.trim(u8, raw, "\"");
+            if (tok.len == 0) continue;
+            const z = try dupeZ(tok);
             try owned.append(alloc, z);
             try ptrs.append(alloc, z.ptr);
         }
@@ -453,6 +477,7 @@ pub fn executePosixIsolated(
         .parent_uid = c.geteuid(),
         .parent_gid = c.getegid(),
         .sbpl_profile_z = sbpl_profile_z,
+        .timeout_ms = req.timeout_ms,
     };
 
     const argv_c: [*:null]const ?[*:0]const u8 = @ptrCast(argv.ptrs.items.ptr);
@@ -679,4 +704,20 @@ pub fn executePosixIsolated(
     common.writeDetail(io, res, "completed inside POSIX isolation boundary");
     res.status_code = @intFromEnum(common.WlStatusCode.ok);
     return res.status_code;
+}
+
+test "buildArgv keeps executable path with spaces intact when cmdline matches exe_z" {
+    const exe = "/opt/my tool/wardline helper";
+    const exe_z = try dupeZ(exe);
+    defer alloc.free(exe_z);
+
+    var argv = try buildArgv(exe_z, exe);
+    defer {
+        for (argv.owned.items) |s| alloc.free(s);
+        argv.owned.deinit(alloc);
+        argv.ptrs.deinit(alloc);
+    }
+    try std.testing.expectEqual(@as(usize, 2), argv.ptrs.items.len);
+    try std.testing.expectEqualStrings(exe, std.mem.span(argv.ptrs.items[0].?));
+    try std.testing.expect(argv.ptrs.items[1] == null);
 }

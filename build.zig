@@ -53,11 +53,25 @@ pub fn build(b: *std.Build) void {
             .query = .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu },
         },
         .{
+            .step_name = "win-arm64",
+            .subdir = "win-arm64",
+            .lib_name = "wardline_engine_arm64",
+            .source = "platforms/win-arm64/engine_arm64.zig",
+            .query = .{ .cpu_arch = .aarch64, .os_tag = .windows, .abi = .gnu },
+        },
+        .{
             .step_name = "linux-x64",
             .subdir = "linux-x64",
             .lib_name = "wardline_engine_x64",
             .source = "platforms/linux/engine_linux.zig",
             .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
+        },
+        .{
+            .step_name = "linux-arm64",
+            .subdir = "linux-arm64",
+            .lib_name = "wardline_engine_arm64",
+            .source = "platforms/linux/engine_linux.zig",
+            .query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
         },
         .{
             .step_name = "macos-x64",
@@ -67,18 +81,37 @@ pub fn build(b: *std.Build) void {
             .query = .{ .cpu_arch = .x86_64, .os_tag = .macos },
         },
         .{
+            .step_name = "macos-arm64",
+            .subdir = "macos-arm64",
+            .lib_name = "wardline_engine_arm64",
+            .source = "platforms/macos/engine_macos.zig",
+            .query = .{ .cpu_arch = .aarch64, .os_tag = .macos },
+        },
+        .{
             .step_name = "freebsd-x64",
             .subdir = "freebsd-x64",
             .lib_name = "wardline_engine_x64",
             .source = "platforms/bsd/engine_bsd.zig",
             .query = .{ .cpu_arch = .x86_64, .os_tag = .freebsd },
         },
+        .{
+            .step_name = "freebsd-arm64",
+            .subdir = "freebsd-arm64",
+            .lib_name = "wardline_engine_arm64",
+            .source = "platforms/bsd/engine_bsd.zig",
+            .query = .{ .cpu_arch = .aarch64, .os_tag = .freebsd },
+        },
     };
 
-    const all_step = b.step("all-engines", "Build static x64 engines for Windows, Linux, macOS, and FreeBSD");
+    const all_step = b.step("all-engines", "Build all 8 static (OS x Arch) engines for Windows, Linux, macOS, and FreeBSD");
 
-    const default_os_tag = builtin.os.tag;
     var default_installed = false;
+    var win_x64_mod: *std.Build.Module = undefined;
+    var win_arm64_mod: *std.Build.Module = undefined;
+    var linux_x64_mod: *std.Build.Module = undefined;
+    var linux_arm64_mod: *std.Build.Module = undefined;
+    var macos_x64_mod: *std.Build.Module = undefined;
+    var macos_arm64_mod: *std.Build.Module = undefined;
 
     for (specs) |spec| {
         const built = makeEngineLib(b, optimize, spec);
@@ -91,10 +124,17 @@ pub fn build(b: *std.Build) void {
         });
         all_step.dependOn(&inst_sub.step);
 
-        if (spec.query.os_tag == default_os_tag) {
+        if (spec.query.os_tag == builtin.os.tag and spec.query.cpu_arch == builtin.cpu.arch) {
             b.installArtifact(built.lib);
             default_installed = true;
         }
+
+        if (std.mem.eql(u8, spec.step_name, "win-x64")) win_x64_mod = built.mod;
+        if (std.mem.eql(u8, spec.step_name, "win-arm64")) win_arm64_mod = built.mod;
+        if (std.mem.eql(u8, spec.step_name, "linux-x64")) linux_x64_mod = built.mod;
+        if (std.mem.eql(u8, spec.step_name, "linux-arm64")) linux_arm64_mod = built.mod;
+        if (std.mem.eql(u8, spec.step_name, "macos-x64")) macos_x64_mod = built.mod;
+        if (std.mem.eql(u8, spec.step_name, "macos-arm64")) macos_arm64_mod = built.mod;
     }
 
     if (!default_installed) {
@@ -118,30 +158,51 @@ pub fn build(b: *std.Build) void {
     const common_tests_step = b.step("common-tests", "Run shared cross-OS binary classifier and ABI tests");
     common_tests_step.dependOn(&b.addRunArtifact(test_common_host).step);
 
-    const win_built = makeEngineLib(b, optimize, specs[0]);
-    const test_x64_win = b.addTest(.{
-        .name = "win-x64-tests",
-        .root_module = win_built.mod,
-    });
+    const test_win_x64 = b.addTest(.{ .name = "win-x64-tests", .root_module = win_x64_mod });
+    const test_win_arm64 = b.addTest(.{ .name = "win-arm64-tests", .root_module = win_arm64_mod });
+    const test_linux_x64 = b.addTest(.{ .name = "linux-x64-tests", .root_module = linux_x64_mod });
+    const test_linux_arm64 = b.addTest(.{ .name = "linux-arm64-tests", .root_module = linux_arm64_mod });
+    const test_macos_x64 = b.addTest(.{ .name = "macos-x64-tests", .root_module = macos_x64_mod });
+    const test_macos_arm64 = b.addTest(.{ .name = "macos-arm64-tests", .root_module = macos_arm64_mod });
 
     const test_step = b.step(
         "test",
-        "Run shared & host Zig tests natively",
+        "Run shared & host Zig tests natively and verify cross-target test builds",
     );
+    test_step.dependOn(&b.addRunArtifact(test_common_host).step);
 
-    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows) {
-        test_step.dependOn(&b.addRunArtifact(test_common_host).step);
-        test_step.dependOn(&b.addRunArtifact(test_x64_win).step);
-    } else if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
-        const linux_built = makeEngineLib(b, optimize, specs[1]);
-        const test_x64_linux = b.addTest(.{
-            .name = "linux-x64-tests",
-            .root_module = linux_built.mod,
-        });
-        test_step.dependOn(&b.addRunArtifact(test_common_host).step);
-        test_step.dependOn(&b.addRunArtifact(test_x64_linux).step);
+    if (builtin.os.tag == .windows and builtin.cpu.arch == .x86_64) {
+        test_step.dependOn(&b.addRunArtifact(test_win_x64).step);
+        test_step.dependOn(&b.addInstallArtifact(test_win_arm64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_linux_x64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_linux_arm64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_macos_x64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_macos_arm64, .{}).step);
+    } else if (builtin.os.tag == .windows and builtin.cpu.arch == .aarch64) {
+        test_step.dependOn(&b.addRunArtifact(test_win_arm64).step);
+        test_step.dependOn(&b.addInstallArtifact(test_win_x64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_linux_x64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_linux_arm64, .{}).step);
+    } else if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        test_step.dependOn(&b.addRunArtifact(test_linux_x64).step);
+        test_step.dependOn(&b.addInstallArtifact(test_linux_arm64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_win_x64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_win_arm64, .{}).step);
+    } else if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
+        test_step.dependOn(&b.addRunArtifact(test_linux_arm64).step);
+        test_step.dependOn(&b.addInstallArtifact(test_linux_x64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_win_x64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_win_arm64, .{}).step);
+    } else if (builtin.os.tag == .macos and builtin.cpu.arch == .x86_64) {
+        test_step.dependOn(&b.addRunArtifact(test_macos_x64).step);
+        test_step.dependOn(&b.addInstallArtifact(test_macos_arm64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_linux_x64, .{}).step);
+    } else if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) {
+        test_step.dependOn(&b.addRunArtifact(test_macos_arm64).step);
+        test_step.dependOn(&b.addInstallArtifact(test_macos_x64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_linux_arm64, .{}).step);
     } else {
-        test_step.dependOn(&b.addRunArtifact(test_common_host).step);
-        test_step.dependOn(&b.addInstallArtifact(test_x64_win, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_win_x64, .{}).step);
+        test_step.dependOn(&b.addInstallArtifact(test_linux_x64, .{}).step);
     }
 }

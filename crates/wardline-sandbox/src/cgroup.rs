@@ -22,8 +22,67 @@ impl Default for CgroupLimits {
     }
 }
 
+impl CgroupLimits {
+    pub fn from_spawn_config(cfg: &crate::SpawnConfig) -> Self {
+        Self {
+            memory_max_bytes: cfg.max_memory_bytes,
+            pids_max: cfg.max_processes,
+            cpu_rate_percent: cfg.cpu_rate_percent,
+            io_bps_max: None,
+        }
+    }
+}
+
 pub fn is_cgroup_v2_available() -> bool {
     Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
+}
+
+pub fn parse_proc_self_cgroup_v2(contents: &str) -> Option<PathBuf> {
+    for line in contents.lines() {
+        if let Some(rel) = line.strip_prefix("0::") {
+            let trimmed = rel.trim().trim_start_matches('/');
+            if trimmed.is_empty() {
+                return None;
+            }
+            return Some(Path::new("/sys/fs/cgroup").join(trimmed));
+        }
+    }
+    None
+}
+
+pub fn candidate_cgroup_parents() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(explicit) = std::env::var("WARDLINE_CGROUP_PARENT") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    candidates.push(PathBuf::from("/sys/fs/cgroup/wardline"));
+    if let Ok(proc_cg) = fs::read_to_string("/proc/self/cgroup") {
+        if let Some(self_slice) = parse_proc_self_cgroup_v2(&proc_cg) {
+            candidates.push(self_slice.join("wardline"));
+            if let Some(parent) = self_slice.parent() {
+                if parent != Path::new("/sys/fs/cgroup") {
+                    candidates.push(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    candidates
+}
+
+pub fn try_create_in_writable_slice(limits: CgroupLimits) -> Option<CgroupScope> {
+    for parent in candidate_cgroup_parents() {
+        let pre_existed = parent.exists();
+        if let Ok(scope) = CgroupScope::create_under(&parent, limits) {
+            return Some(scope);
+        }
+        if !pre_existed && parent.exists() {
+            let _ = fs::remove_dir(&parent);
+        }
+    }
+    None
 }
 
 /// Ephemeral Linux cgroup v2 leaf controller with automatic cleanup on drop.
@@ -132,5 +191,28 @@ mod tests {
         }
         assert!(!leaf_path.exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_proc_self_cgroup_v2_delegate_and_spawn_limits() {
+        let sample = "0::/user.slice/user-1000.slice/session-1.scope\n";
+        assert_eq!(
+            parse_proc_self_cgroup_v2(sample),
+            Some(PathBuf::from(
+                "/sys/fs/cgroup/user.slice/user-1000.slice/session-1.scope"
+            ))
+        );
+        assert_eq!(parse_proc_self_cgroup_v2("0::/\n"), None);
+
+        let cfg = crate::SpawnConfig {
+            max_memory_bytes: 256 * 1024 * 1024,
+            max_processes: 12,
+            cpu_rate_percent: 40,
+            ..Default::default()
+        };
+        let lim = CgroupLimits::from_spawn_config(&cfg);
+        assert_eq!(lim.memory_max_bytes, 256 * 1024 * 1024);
+        assert_eq!(lim.pids_max, 12);
+        assert_eq!(lim.cpu_rate_percent, 40);
     }
 }
