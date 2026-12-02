@@ -410,10 +410,19 @@ pub fn broker_write_with_provenance(
             && (r.paths.is_empty()
                 || r.paths.iter().any(|p| {
                     let norm_p = normalize_host_lexical_path(p).unwrap_or_else(|_| p.clone());
-                    is_host_prefix_match(&canonical_target, &norm_p)
-                        || normalize_host_lexical_path(&base_dir.join(p).to_string_lossy())
+                    let matches_direct = is_host_prefix_match(&canonical_target, &norm_p);
+                    let matches_rel =
+                        normalize_host_lexical_path(&base_dir.join(p).to_string_lossy())
                             .map(|a| is_host_prefix_match(&canonical_target, &a))
-                            .unwrap_or(false)
+                            .unwrap_or(false);
+                    let matches_canon_base = canonicalize_existing_path_no_follow(base_dir)
+                        .ok()
+                        .and_then(|cb| {
+                            normalize_host_lexical_path(&cb.join(p).to_string_lossy()).ok()
+                        })
+                        .map(|a| is_host_prefix_match(&canonical_target, &a))
+                        .unwrap_or(false);
+                    matches_direct || matches_rel || matches_canon_base
                 }))
     }) {
         Decision::RequireApproval {

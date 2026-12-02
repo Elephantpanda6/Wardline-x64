@@ -1361,13 +1361,17 @@ require_on_write = false
     };
 
     // 1. Path traversal / ADS attempts inside active escrow MUST fail closed.
-    for bad_path in [
-        "../outside.txt",
-        "out/../../outside.txt",
+    let mut bad_paths: Vec<&str> = vec!["../outside.txt", "out/../../outside.txt"];
+    #[cfg(windows)]
+    bad_paths.extend([
         r"out\..\..\outside.txt",
         "out/base.txt:hidden",
         r"\\?\C:\Windows\win.ini",
-    ] {
+    ]);
+    #[cfg(unix)]
+    bad_paths.extend(["/etc/passwd", "out/../../../etc/passwd"]);
+
+    for bad_path in bad_paths {
         let resp = engine.handle_request(GuardRequest::BrokerFileWrite {
             path: bad_path.into(),
             content_b64: B64.encode(b"pwn"),
