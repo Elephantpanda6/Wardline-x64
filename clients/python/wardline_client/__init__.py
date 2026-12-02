@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import errno
 import json
 import os
@@ -45,12 +46,19 @@ class DeniedError(WardlineError):
         self.remediation = remediation
 
 
-def _run_json_cli(cmd: list[str], allow_exit_codes: tuple[int, ...] = (0,)) -> dict[str, Any]:
+def _encode_b64(content: str | bytes) -> str:
+    raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _run_json_cli(cmd: list[str], allow_exit_codes: tuple[int, ...] = (0,)) -> Any:
     proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
-    if proc.returncode in allow_exit_codes or (proc.stdout and proc.stdout.strip().startswith("{")):
+    if proc.returncode in allow_exit_codes or (
+        proc.stdout and proc.stdout.strip().startswith(("{", "["))
+    ):
         try:
             payload = json.loads(proc.stdout)
-            if isinstance(payload, dict):
+            if isinstance(payload, (dict, list)):
                 return payload
         except json.JSONDecodeError:
             pass
@@ -149,8 +157,32 @@ class WardlineClient:
         cmd.extend(["--", url])
         return _run_json_cli(cmd)
 
+    def health(self) -> dict[str, Any]:
+        return _unwrap_checked_response(self.pipe_request({"op": "health"}))
+
+    def learn(self) -> dict[str, Any]:
+        return _unwrap_checked_response(self.pipe_request({"op": "capability_learn"}))
+
     def fs_read(self, path: str, max_bytes: int | None = None) -> dict[str, Any]:
-        req: dict[str, Any] = {"type": "broker_file_read", "path": path}
+        req: dict[str, Any] = {"op": "broker_file_read", "path": path}
+        if max_bytes is not None:
+            req["max_bytes"] = max_bytes
+        return _unwrap_checked_response(self.pipe_request(req))
+
+    def fs_read_opaque(
+        self,
+        path: str,
+        allowed_hosts: list[str] | None = None,
+        allow_fs_write: bool = False,
+        max_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {
+            "op": "broker_file_read",
+            "path": path,
+            "as_opaque_handle": True,
+            "allowed_hosts": list(allowed_hosts or []),
+            "allow_fs_write": allow_fs_write,
+        }
         if max_bytes is not None:
             req["max_bytes"] = max_bytes
         return _unwrap_checked_response(self.pipe_request(req))
@@ -158,22 +190,67 @@ class WardlineClient:
     def fs_write(
         self,
         path: str,
-        content: str,
+        content: str | bytes,
         append: bool = False,
         approval_ticket_id: str | None = None,
     ) -> dict[str, Any]:
         req: dict[str, Any] = {
-            "type": "broker_file_write",
+            "op": "broker_file_write",
             "path": path,
-            "content": content,
+            "content_b64": _encode_b64(content),
             "append": append,
         }
         if approval_ticket_id:
             req["approval_ticket_id"] = approval_ticket_id
         return _unwrap_checked_response(self.pipe_request(req))
 
-    def learn(self) -> dict[str, Any]:
-        return _unwrap_checked_response(self.pipe_request({"type": "capability_learn"}))
+    def provenance_status(self) -> dict[str, Any]:
+        return _unwrap_checked_response(self.pipe_request({"op": "provenance_status"}))
+
+    def session_advance_phase(self, target_phase: str) -> dict[str, Any]:
+        return _unwrap_checked_response(
+            self.pipe_request({"op": "session_advance_phase", "target_phase": target_phase})
+        )
+
+    def opaque_mint(
+        self,
+        content: str | bytes,
+        allowed_hosts: list[str] | None = None,
+        allow_fs_write: bool = False,
+        ttl_secs: int | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {
+            "op": "opaque_mint",
+            "content_b64": _encode_b64(content),
+            "allowed_hosts": list(allowed_hosts or []),
+            "allow_fs_write": allow_fs_write,
+        }
+        if ttl_secs is not None:
+            req["ttl_secs"] = ttl_secs
+        return _unwrap_checked_response(self.pipe_request(req))
+
+    def opaque_inspect(self, handle: str) -> dict[str, Any]:
+        return _unwrap_checked_response(
+            self.pipe_request({"op": "opaque_inspect", "handle": handle})
+        )
+
+    def escrow_begin(self, label: str | None = None) -> dict[str, Any]:
+        req: dict[str, Any] = {"op": "escrow_begin"}
+        if label is not None:
+            req["label"] = label
+        return _unwrap_checked_response(self.pipe_request(req))
+
+    def escrow_status(self) -> dict[str, Any]:
+        return _unwrap_checked_response(self.pipe_request({"op": "escrow_status"}))
+
+    def escrow_commit(self, approval_ticket_id: str | None = None) -> dict[str, Any]:
+        req: dict[str, Any] = {"op": "escrow_commit"}
+        if approval_ticket_id is not None:
+            req["approval_ticket_id"] = approval_ticket_id
+        return _unwrap_checked_response(self.pipe_request(req))
+
+    def escrow_rollback(self) -> dict[str, Any]:
+        return _unwrap_checked_response(self.pipe_request({"op": "escrow_rollback"}))
 
     def audit_stats(self, log_path: str = "wardline_audit.wlog") -> dict[str, Any]:
         return _run_json_cli([self.wardline_bin, "audit", "stats", "--log", log_path, "--json"])
@@ -191,13 +268,46 @@ class WardlineClient:
             cmd.extend(["--limit", str(limit)])
         return _run_json_cli(cmd)
 
-    def approve_list(self, store: str = "wardline_approvals.json") -> dict[str, Any]:
-        return _run_json_cli([self.wardline_bin, "approve", "list", "--store", store, "--json"])
+    def approve_list(
+        self,
+        store: str | None = None,
+        state_dir: str = ".wardline",
+    ) -> Any:
+        cmd = [self.wardline_bin, "approve", "list", "--state-dir", state_dir, "--json"]
+        if store:
+            cmd.extend(["--store", store])
+        return _run_json_cli(cmd)
 
-    def approve_ticket(self, ticket_id: str, store: str = "wardline_approvals.json") -> dict[str, Any]:
-        return _run_json_cli(
-            [self.wardline_bin, "approve", "approve", "--store", store, "--ticket", ticket_id, "--json"]
-        )
+    def approve_ticket(
+        self,
+        ticket_id: str,
+        store: str | None = None,
+        state_dir: str = ".wardline",
+    ) -> dict[str, Any]:
+        cmd = [
+            self.wardline_bin,
+            "approve",
+            "grant",
+            "--state-dir",
+            state_dir,
+            "--ticket",
+            ticket_id,
+        ]
+        if store:
+            cmd.extend(["--store", store])
+        proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        if proc.stdout and proc.stdout.strip().startswith("{"):
+            try:
+                parsed = json.loads(proc.stdout)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(
+                proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr
+            )
+        return {"status": "ok", "output": proc.stdout.strip()}
 
     def panic(
         self,

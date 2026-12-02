@@ -2,6 +2,8 @@
 
 use std::io::{Read, Write};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,11 +12,40 @@ use uuid::Uuid;
 
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const EXIT_APPROVAL_REQUIRED: i32 = 3;
+const WIN_ERROR_PIPE_BUSY: i32 = 231;
 
 #[cfg(windows)]
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\wardline_guard";
 #[cfg(unix)]
 pub const DEFAULT_PIPE_NAME: &str = "/tmp/wardline_guard.sock";
+
+/// Encodes arbitrary bytes using standard RFC 4648 base64 with `=` padding.
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -113,6 +144,117 @@ pub fn unwrap_checked(resp: GuardResponse) -> Result<Value, ClientError> {
     }
 }
 
+pub(crate) fn build_health_request() -> Value {
+    serde_json::json!({ "op": "health" })
+}
+
+pub(crate) fn build_learn_request() -> Value {
+    serde_json::json!({ "op": "capability_learn" })
+}
+
+pub(crate) fn build_fs_read_request(path: &str, max_bytes: Option<usize>) -> Value {
+    let mut req = serde_json::json!({
+        "op": "broker_file_read",
+        "path": path,
+    });
+    if let Some(m) = max_bytes {
+        req["max_bytes"] = Value::from(m);
+    }
+    req
+}
+
+pub(crate) fn build_fs_read_opaque_request(
+    path: &str,
+    allowed_hosts: &[&str],
+    allow_fs_write: bool,
+) -> Value {
+    serde_json::json!({
+        "op": "broker_file_read",
+        "path": path,
+        "as_opaque_handle": true,
+        "allowed_hosts": allowed_hosts,
+        "allow_fs_write": allow_fs_write,
+    })
+}
+
+pub(crate) fn build_fs_write_request(
+    path: &str,
+    content: &[u8],
+    append: bool,
+    approval_ticket_id: Option<Uuid>,
+) -> Value {
+    let mut req = serde_json::json!({
+        "op": "broker_file_write",
+        "path": path,
+        "content_b64": encode_base64(content),
+        "append": append,
+    });
+    if let Some(t) = approval_ticket_id {
+        req["approval_ticket_id"] = Value::String(t.to_string());
+    }
+    req
+}
+
+pub(crate) fn build_provenance_status_request() -> Value {
+    serde_json::json!({ "op": "provenance_status" })
+}
+
+pub(crate) fn build_session_advance_phase_request(target_phase: &str) -> Value {
+    serde_json::json!({
+        "op": "session_advance_phase",
+        "target_phase": target_phase,
+    })
+}
+
+pub(crate) fn build_opaque_mint_request(
+    bytes: &[u8],
+    allowed_hosts: &[&str],
+    allow_fs_write: bool,
+    ttl_secs: Option<u64>,
+) -> Value {
+    let mut req = serde_json::json!({
+        "op": "opaque_mint",
+        "content_b64": encode_base64(bytes),
+        "allowed_hosts": allowed_hosts,
+        "allow_fs_write": allow_fs_write,
+    });
+    if let Some(ttl) = ttl_secs {
+        req["ttl_secs"] = Value::from(ttl);
+    }
+    req
+}
+
+pub(crate) fn build_opaque_inspect_request(handle: &str) -> Value {
+    serde_json::json!({
+        "op": "opaque_inspect",
+        "handle": handle,
+    })
+}
+
+pub(crate) fn build_escrow_begin_request(label: Option<&str>) -> Value {
+    let mut req = serde_json::json!({ "op": "escrow_begin" });
+    if let Some(l) = label {
+        req["label"] = Value::String(l.to_string());
+    }
+    req
+}
+
+pub(crate) fn build_escrow_status_request() -> Value {
+    serde_json::json!({ "op": "escrow_status" })
+}
+
+pub(crate) fn build_escrow_commit_request(approval_ticket_id: Option<Uuid>) -> Value {
+    let mut req = serde_json::json!({ "op": "escrow_commit" });
+    if let Some(t) = approval_ticket_id {
+        req["approval_ticket_id"] = Value::String(t.to_string());
+    }
+    req
+}
+
+pub(crate) fn build_escrow_rollback_request() -> Value {
+    serde_json::json!({ "op": "escrow_rollback" })
+}
+
 #[derive(Debug, Clone)]
 pub struct WardlineClient {
     pub wardline_bin: String,
@@ -147,13 +289,33 @@ impl WardlineClient {
                 return read_ipc_frame(&mut stream);
             }
         }
-        let mut fh = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&self.pipe_name)?;
-        fh.write_all(&frame)?;
-        fh.flush()?;
-        read_ipc_frame(&mut fh)
+        let mut last_err = None;
+        for attempt in 0..=10 {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.pipe_name)
+            {
+                Ok(mut fh) => {
+                    fh.write_all(&frame)?;
+                    fh.flush()?;
+                    return read_ipc_frame(&mut fh);
+                }
+                Err(err) => {
+                    let is_busy = err.raw_os_error() == Some(WIN_ERROR_PIPE_BUSY)
+                        || err.kind() == std::io::ErrorKind::WouldBlock;
+                    if is_busy && attempt < 10 {
+                        last_err = Some(err);
+                        thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    return Err(ClientError::Io(err));
+                }
+            }
+        }
+        Err(ClientError::Io(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "pipe busy")
+        })))
     }
 
     pub fn run_json_cli(&self, args: &[&str]) -> Result<Value, ClientError> {
@@ -186,35 +348,87 @@ impl WardlineClient {
         self.run_json_cli(&["audit", "stats", "--log", log_path, "--json"])
     }
 
+    pub fn health(&self) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_health_request())?)
+    }
+
     pub fn fs_read(&self, path: &str, max_bytes: Option<usize>) -> Result<Value, ClientError> {
-        let mut req = serde_json::json!({ "type": "broker_file_read", "path": path });
-        if let Some(m) = max_bytes {
-            req["max_bytes"] = Value::from(m);
-        }
-        unwrap_checked(self.pipe_request(&req)?)
+        unwrap_checked(self.pipe_request(&build_fs_read_request(path, max_bytes))?)
+    }
+
+    pub fn fs_read_opaque(
+        &self,
+        path: &str,
+        allowed_hosts: &[&str],
+        allow_fs_write: bool,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_fs_read_opaque_request(
+            path,
+            allowed_hosts,
+            allow_fs_write,
+        ))?)
     }
 
     pub fn fs_write(
         &self,
         path: &str,
-        content: &str,
+        content: impl AsRef<[u8]>,
         append: bool,
         approval_ticket_id: Option<Uuid>,
     ) -> Result<Value, ClientError> {
-        let mut req = serde_json::json!({
-            "type": "broker_file_write",
-            "path": path,
-            "content": content,
-            "append": append,
-        });
-        if let Some(t) = approval_ticket_id {
-            req["approval_ticket_id"] = Value::String(t.to_string());
-        }
-        unwrap_checked(self.pipe_request(&req)?)
+        unwrap_checked(self.pipe_request(&build_fs_write_request(
+            path,
+            content.as_ref(),
+            append,
+            approval_ticket_id,
+        ))?)
     }
 
     pub fn learn(&self) -> Result<Value, ClientError> {
-        unwrap_checked(self.pipe_request(&serde_json::json!({ "type": "capability_learn" }))?)
+        unwrap_checked(self.pipe_request(&build_learn_request())?)
+    }
+
+    pub fn provenance_status(&self) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_provenance_status_request())?)
+    }
+
+    pub fn session_advance_phase(&self, target_phase: &str) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_session_advance_phase_request(target_phase))?)
+    }
+
+    pub fn opaque_mint(
+        &self,
+        bytes: &[u8],
+        allowed_hosts: &[&str],
+        allow_fs_write: bool,
+        ttl_secs: Option<u64>,
+    ) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_opaque_mint_request(
+            bytes,
+            allowed_hosts,
+            allow_fs_write,
+            ttl_secs,
+        ))?)
+    }
+
+    pub fn opaque_inspect(&self, handle: &str) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_opaque_inspect_request(handle))?)
+    }
+
+    pub fn escrow_begin(&self, label: Option<&str>) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_escrow_begin_request(label))?)
+    }
+
+    pub fn escrow_status(&self) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_escrow_status_request())?)
+    }
+
+    pub fn escrow_commit(&self, approval_ticket_id: Option<Uuid>) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_escrow_commit_request(approval_ticket_id))?)
+    }
+
+    pub fn escrow_rollback(&self) -> Result<Value, ClientError> {
+        unwrap_checked(self.pipe_request(&build_escrow_rollback_request())?)
     }
 }
 
@@ -222,6 +436,18 @@ impl WardlineClient {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn rfc4648_base64_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
+        assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode_base64(&[0x00, 0xff, 0x80]), "AP+A");
+    }
 
     #[test]
     fn ipc_framing_and_typed_errors() {
@@ -248,5 +474,129 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(den, ClientError::Denied { remediation: Some(_), .. }));
+    }
+
+    #[test]
+    fn wire_protocol_requests_use_op_and_content_b64() {
+        assert_eq!(build_health_request(), serde_json::json!({"op": "health"}));
+        assert_eq!(
+            build_learn_request(),
+            serde_json::json!({"op": "capability_learn"})
+        );
+        assert_eq!(
+            build_fs_read_request("notes.txt", Some(128)),
+            serde_json::json!({
+                "op": "broker_file_read",
+                "path": "notes.txt",
+                "max_bytes": 128
+            })
+        );
+        assert_eq!(
+            build_fs_read_opaque_request("secret.txt", &["api.example.com"], true),
+            serde_json::json!({
+                "op": "broker_file_read",
+                "path": "secret.txt",
+                "as_opaque_handle": true,
+                "allowed_hosts": ["api.example.com"],
+                "allow_fs_write": true
+            })
+        );
+
+        let tid = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        assert_eq!(
+            build_fs_write_request("out.txt", b"foobar", true, Some(tid)),
+            serde_json::json!({
+                "op": "broker_file_write",
+                "path": "out.txt",
+                "content_b64": "Zm9vYmFy",
+                "append": true,
+                "approval_ticket_id": "11111111-1111-1111-1111-111111111111"
+            })
+        );
+
+        assert_eq!(
+            build_provenance_status_request(),
+            serde_json::json!({"op": "provenance_status"})
+        );
+        assert_eq!(
+            build_session_advance_phase_request("run"),
+            serde_json::json!({"op": "session_advance_phase", "target_phase": "run"})
+        );
+        assert_eq!(
+            build_opaque_mint_request(b"secret", &["api.github.com"], false, Some(60)),
+            serde_json::json!({
+                "op": "opaque_mint",
+                "content_b64": "c2VjcmV0",
+                "allowed_hosts": ["api.github.com"],
+                "allow_fs_write": false,
+                "ttl_secs": 60
+            })
+        );
+        assert_eq!(
+            build_opaque_inspect_request("wl://cap/0123456789abcdef0123456789abcdef"),
+            serde_json::json!({
+                "op": "opaque_inspect",
+                "handle": "wl://cap/0123456789abcdef0123456789abcdef"
+            })
+        );
+        assert_eq!(
+            build_escrow_begin_request(Some("tx-1")),
+            serde_json::json!({"op": "escrow_begin", "label": "tx-1"})
+        );
+        assert_eq!(
+            build_escrow_status_request(),
+            serde_json::json!({"op": "escrow_status"})
+        );
+        assert_eq!(
+            build_escrow_commit_request(Some(tid)),
+            serde_json::json!({
+                "op": "escrow_commit",
+                "approval_ticket_id": "11111111-1111-1111-1111-111111111111"
+            })
+        );
+        assert_eq!(
+            build_escrow_rollback_request(),
+            serde_json::json!({"op": "escrow_rollback"})
+        );
+    }
+
+    #[test]
+    fn live_contract_pipe() {
+        let Ok(pipe) = std::env::var("WARDLINE_LIVE_TEST_PIPE") else {
+            return;
+        };
+        if pipe.is_empty() {
+            return;
+        }
+        let client = WardlineClient::new("wardline", pipe);
+        let health = client.health().expect("health failed");
+        assert!(health.get("policy_name").is_some(), "unexpected health: {health}");
+
+        let learn = client.learn().expect("learn failed");
+        assert!(learn.get("policy_name").is_some(), "unexpected learn: {learn}");
+
+        let prov = client.provenance_status().expect("provenance_status failed");
+        assert!(prov.get("session_phase").is_some() || prov.get("phase").is_some(), "unexpected provenance: {prov}");
+
+        let minted = client
+            .opaque_mint(b"RUST_LIVE_SECRET_99", &[], true, Some(60))
+            .expect("opaque_mint failed");
+        let handle = minted
+            .get("handle")
+            .or_else(|| minted.get("opaque_handle"))
+            .and_then(|v| v.as_str())
+            .expect("missing handle in opaque_mint response");
+        assert!(handle.starts_with("wl://cap/"), "bad handle: {handle}");
+
+        let inspected = client.opaque_inspect(handle).expect("opaque_inspect failed");
+        let inspected_json = inspected.to_string();
+        assert!(
+            !inspected_json.contains("RUST_LIVE_SECRET_99"),
+            "raw secret leaked in opaque_inspect: {inspected_json}"
+        );
+
+        let _ = client.escrow_begin(Some("rust-live")).expect("escrow_begin failed");
+        let _ = client.escrow_status().expect("escrow_status failed");
+        let _ = client.escrow_rollback().expect("escrow_rollback failed");
     }
 }

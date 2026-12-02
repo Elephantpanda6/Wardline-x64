@@ -2,6 +2,7 @@ package wardline
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -12,11 +13,16 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"syscall"
+	"time"
 )
 
 const (
 	MaxIPCFrameBytes     = 16 * 1024 * 1024
 	ExitApprovalRequired = 3
+	winErrorPipeBusy     = syscall.Errno(231)
+	pipeBusyMaxRetries   = 10
+	pipeBusyRetryDelay   = 25 * time.Millisecond
 )
 
 func DefaultPipeName() string {
@@ -141,6 +147,18 @@ func CheckResponse(resp *GuardResponse) (*GuardResponse, error) {
 	}
 }
 
+func isPipeBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) && errno == winErrorPipeBusy {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "pipe instances are busy") || strings.Contains(msg, "busy")
+}
+
 func (c *Client) PipeRequest(req any) (*GuardResponse, error) {
 	frame, err := EncodeIPCFrame(req)
 	if err != nil {
@@ -157,15 +175,189 @@ func (c *Client) PipeRequest(req any) (*GuardResponse, error) {
 		}
 		return DecodeIPCFrame(conn)
 	}
-	fh, err := os.OpenFile(c.PipeName, os.O_RDWR, 0)
-	if err != nil {
-		return nil, err
+
+	var fh *os.File
+	var openErr error
+	for attempt := 0; attempt <= pipeBusyMaxRetries; attempt++ {
+		fh, openErr = os.OpenFile(c.PipeName, os.O_RDWR, 0)
+		if openErr == nil {
+			break
+		}
+		if isPipeBusyError(openErr) && attempt < pipeBusyMaxRetries {
+			time.Sleep(pipeBusyRetryDelay)
+			continue
+		}
+		return nil, openErr
 	}
 	defer fh.Close()
 	if _, err := fh.Write(frame); err != nil {
 		return nil, err
 	}
 	return DecodeIPCFrame(fh)
+}
+
+func (c *Client) checkedPipeRequest(req any) (*GuardResponse, error) {
+	resp, err := c.PipeRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	return CheckResponse(resp)
+}
+
+func nonNilHosts(hosts []string) []string {
+	if hosts == nil {
+		return []string{}
+	}
+	return hosts
+}
+
+func buildHealthRequest() map[string]any {
+	return map[string]any{"op": "health"}
+}
+
+func buildLearnRequest() map[string]any {
+	return map[string]any{"op": "capability_learn"}
+}
+
+func buildFsReadRequest(path string, maxBytes *int) map[string]any {
+	req := map[string]any{
+		"op":   "broker_file_read",
+		"path": path,
+	}
+	if maxBytes != nil {
+		req["max_bytes"] = *maxBytes
+	}
+	return req
+}
+
+func buildFsReadOpaqueRequest(path string, allowedHosts []string, allowFsWrite bool) map[string]any {
+	return map[string]any{
+		"op":               "broker_file_read",
+		"path":             path,
+		"as_opaque_handle": true,
+		"allowed_hosts":    nonNilHosts(allowedHosts),
+		"allow_fs_write":   allowFsWrite,
+	}
+}
+
+func buildFsWriteRequest(path string, content []byte, appendMode bool, approvalTicketID string) map[string]any {
+	req := map[string]any{
+		"op":          "broker_file_write",
+		"path":        path,
+		"content_b64": base64.StdEncoding.EncodeToString(content),
+		"append":      appendMode,
+	}
+	if approvalTicketID != "" {
+		req["approval_ticket_id"] = approvalTicketID
+	}
+	return req
+}
+
+func buildProvenanceStatusRequest() map[string]any {
+	return map[string]any{"op": "provenance_status"}
+}
+
+func buildSessionAdvancePhaseRequest(targetPhase string) map[string]any {
+	return map[string]any{
+		"op":           "session_advance_phase",
+		"target_phase": targetPhase,
+	}
+}
+
+func buildOpaqueMintRequest(content []byte, allowedHosts []string, allowFsWrite bool, ttlSecs *uint64) map[string]any {
+	req := map[string]any{
+		"op":             "opaque_mint",
+		"content_b64":    base64.StdEncoding.EncodeToString(content),
+		"allowed_hosts":  nonNilHosts(allowedHosts),
+		"allow_fs_write": allowFsWrite,
+	}
+	if ttlSecs != nil {
+		req["ttl_secs"] = *ttlSecs
+	}
+	return req
+}
+
+func buildOpaqueInspectRequest(handle string) map[string]any {
+	return map[string]any{
+		"op":     "opaque_inspect",
+		"handle": handle,
+	}
+}
+
+func buildEscrowBeginRequest(label string) map[string]any {
+	req := map[string]any{"op": "escrow_begin"}
+	if label != "" {
+		req["label"] = label
+	}
+	return req
+}
+
+func buildEscrowStatusRequest() map[string]any {
+	return map[string]any{"op": "escrow_status"}
+}
+
+func buildEscrowCommitRequest(approvalTicketID string) map[string]any {
+	req := map[string]any{"op": "escrow_commit"}
+	if approvalTicketID != "" {
+		req["approval_ticket_id"] = approvalTicketID
+	}
+	return req
+}
+
+func buildEscrowRollbackRequest() map[string]any {
+	return map[string]any{"op": "escrow_rollback"}
+}
+
+func (c *Client) Health() (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildHealthRequest())
+}
+
+func (c *Client) Learn() (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildLearnRequest())
+}
+
+func (c *Client) FsRead(path string, maxBytes *int) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildFsReadRequest(path, maxBytes))
+}
+
+func (c *Client) FsReadOpaque(path string, allowedHosts []string, allowFsWrite bool) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildFsReadOpaqueRequest(path, allowedHosts, allowFsWrite))
+}
+
+func (c *Client) FsWrite(path string, content []byte, appendMode bool, approvalTicketID string) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildFsWriteRequest(path, content, appendMode, approvalTicketID))
+}
+
+func (c *Client) ProvenanceStatus() (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildProvenanceStatusRequest())
+}
+
+func (c *Client) SessionAdvancePhase(targetPhase string) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildSessionAdvancePhaseRequest(targetPhase))
+}
+
+func (c *Client) OpaqueMint(content []byte, allowedHosts []string, allowFsWrite bool, ttlSecs *uint64) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildOpaqueMintRequest(content, allowedHosts, allowFsWrite, ttlSecs))
+}
+
+func (c *Client) OpaqueInspect(handle string) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildOpaqueInspectRequest(handle))
+}
+
+func (c *Client) EscrowBegin(label string) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildEscrowBeginRequest(label))
+}
+
+func (c *Client) EscrowStatus() (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildEscrowStatusRequest())
+}
+
+func (c *Client) EscrowCommit(approvalTicketID string) (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildEscrowCommitRequest(approvalTicketID))
+}
+
+func (c *Client) EscrowRollback() (*GuardResponse, error) {
+	return c.checkedPipeRequest(buildEscrowRollbackRequest())
 }
 
 func (c *Client) RunCLIJSON(args ...string) (map[string]any, error) {
