@@ -301,6 +301,33 @@ pub fn broker_write(
     append: bool,
     now_unix: u64,
 ) -> Result<BrokerWriteResult, BrokerError> {
+    broker_write_with_provenance(
+        policy,
+        base_dir,
+        approvals,
+        approval_ticket_id,
+        raw_path,
+        content,
+        append,
+        now_unix,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn broker_write_with_provenance(
+    policy: &CompiledPolicy,
+    base_dir: &Path,
+    approvals: Option<&ApprovalStore>,
+    approval_ticket_id: Option<Uuid>,
+    raw_path: &str,
+    content: &[u8],
+    append: bool,
+    now_unix: u64,
+    provenance_digest_bytes: Option<&[u8]>,
+    require_approval_for_taint: bool,
+) -> Result<BrokerWriteResult, BrokerError> {
     let (candidate, _) = anchor_user_path(raw_path, base_dir)?;
     check_denied_prefixes(policy, base_dir, &candidate)?;
 
@@ -353,7 +380,12 @@ pub fn broker_write(
     let synthetic_action = ActionRequest::FsWrite {
         path: canonical_target.clone(),
     };
-    let decision = if policy.manifest.approvals.require_on_write {
+    let decision = if require_approval_for_taint {
+        Decision::RequireApproval {
+            reason: "session tainted by untrusted provenance; explicit approval required for write".into(),
+            scope_key: format!("taint:fs_write:{}", canonical_target.to_ascii_lowercase()),
+        }
+    } else if policy.manifest.approvals.require_on_write {
         Decision::RequireApproval {
             reason: "manifest requires explicit approval for filesystem writes".into(),
             scope_key: format!("fs_write:{}", canonical_target.to_ascii_lowercase()),
@@ -365,9 +397,15 @@ pub fn broker_write(
         let store = approvals.ok_or_else(|| {
             BrokerError::Denied("write requires approval but no ApprovalStore is active".into())
         })?;
-        let mut binding = Vec::with_capacity(1 + content.len());
+        let mut binding = zeroize::Zeroizing::new(Vec::with_capacity(
+            1 + content.len() + provenance_digest_bytes.map_or(0, |d| 1 + d.len()),
+        ));
         binding.push(u8::from(append));
         binding.extend_from_slice(content);
+        if let Some(prov) = provenance_digest_bytes {
+            binding.push(0);
+            binding.extend_from_slice(prov);
+        }
         let digest = compute_bound_action_digest(
             &synthetic_action,
             &policy.manifest.name,

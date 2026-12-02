@@ -12,26 +12,37 @@ use wardline_core::binary::{inspect_binary_file, BinaryFormat};
 use wardline_core::capability::{host_matches_pattern, parse_canonical_destination, CapabilityScope};
 use wardline_core::path::{is_host_prefix_match, normalize_host_lexical_path, validate_safe_host_path};
 use wardline_core::{
-    ActionRequest, ArchExecutionMode, Decision, IsolationLevel, NetMethod, TargetArch, TargetOs,
+    extract_opaque_handles, ActionRequest, ArchExecutionMode, ConfidentialityLevel, Decision,
+    IntegrityLevel, IsolationLevel, NetMethod, ProvenanceLabel, TargetArch, TargetOs,
 };
-use wardline_egress::{execute_egress_request_with_budgets, BudgetStore, EgressError, EgressRequest};
+use wardline_egress::{execute_egress_request_full, BudgetStore, EgressError, EgressRequest};
 use wardline_log::{compute_argv_digest_hex, AuditEvent, WalWriter};
+use wardline_platform::cow::ShadowWorkspace;
+use wardline_platform::fs_safe::verify_no_reparse_from_root;
+use wardline_platform::PlatformError;
 use wardline_policy::manifest::WorkspaceMode;
-use wardline_policy::{evaluate_action_explained, CompiledPolicy, ExecContext, SessionState};
+use wardline_policy::{
+    evaluate_action_explained, CompiledPolicy, ExecContext, SessionPhase, SessionState,
+};
 use wardline_sandbox::{
     engine_identity, probe_capabilities, select_backend_for_tier, EngineStatus, SandboxInitError,
     SpawnConfig,
 };
-use wardline_vault::{StreamingScrubber, VaultStore};
+use wardline_vault::{SecretBytes, StreamingScrubber, VaultStore};
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(windows)]
 use crate::file_broker::canonicalize_existing_path_no_follow;
 use crate::file_broker::{
-    broker_read, broker_write, check_denied_prefixes, is_path_within_policy_or_base, BrokerError,
+    broker_read, broker_write_with_provenance, check_denied_prefixes,
+    is_path_within_policy_or_base, BrokerError,
 };
+use crate::pe_och::{ActiveEscrow, OpaqueHandleRegistry};
 use crate::protocol::{
-    CapabilityLearnPayload, FileReadPayload, FileWritePayload, GuardRequest, GuardResponse,
-    HealthPayload, RunToolPayload,
+    CapabilityLearnPayload, EscrowBeginPayload, EscrowCommitPayload, EscrowRollbackPayload,
+    EscrowStatusPayload, FileReadPayload, FileWritePayload, GuardRequest, GuardResponse,
+    HealthPayload, OpaqueInspectPayload, OpaqueMintPayload, ProvenanceStatusPayload,
+    RunToolPayload, SessionAdvancePhasePayload,
 };
 
 fn unix_now_secs() -> u64 {
@@ -317,7 +328,63 @@ fn cert_scope_allows(
     default_working_dir: &str,
 ) -> Result<(), String> {
     match req {
-        GuardRequest::Health | GuardRequest::CapabilityLearn => Ok(()),
+        GuardRequest::Health
+        | GuardRequest::CapabilityLearn
+        | GuardRequest::ProvenanceStatus
+        | GuardRequest::OpaqueInspect { .. }
+        | GuardRequest::EscrowStatus
+        | GuardRequest::EscrowRollback
+        | GuardRequest::SessionAdvancePhase { .. } => Ok(()),
+        GuardRequest::OpaqueMint {
+            allowed_hosts,
+            allow_fs_write,
+            ..
+        } => {
+            if !allowed_hosts.is_empty() {
+                for host in allowed_hosts {
+                    let net_ok = scopes.iter().any(|s| match s {
+                        CapabilityScope::Net { host_pattern, .. } => {
+                            host.eq_ignore_ascii_case(host_pattern)
+                                || host_matches_pattern(host, host_pattern)
+                        }
+                        _ => false,
+                    });
+                    if !net_ok {
+                        return Err(format!("WardCert missing Net scope for opaque host '{host}'"));
+                    }
+                }
+                Ok(())
+            } else if *allow_fs_write {
+                let ok = scopes
+                    .iter()
+                    .any(|s| matches!(s, CapabilityScope::FsWrite { .. }));
+                if ok {
+                    Ok(())
+                } else {
+                    Err("WardCert missing FsWrite scope for OpaqueMint".into())
+                }
+            } else if scopes.is_empty() {
+                Err("WardCert has no scopes for OpaqueMint".into())
+            } else {
+                Ok(())
+            }
+        }
+        GuardRequest::EscrowBegin { .. } | GuardRequest::EscrowCommit { .. } => {
+            let base_norm = anchor_scope_path(".", base_dir)?;
+            let ok = scopes.iter().any(|s| match s {
+                CapabilityScope::FsWrite { root } => anchor_scope_path(root, base_dir)
+                    .map(|r| is_host_prefix_match(&r, &base_norm) || is_host_prefix_match(&base_norm, &r))
+                    .unwrap_or(false),
+                _ => false,
+            });
+            if ok {
+                Ok(())
+            } else {
+                Err(format!(
+                    "WardCert missing FsWrite scope covering workspace '{base_norm}'"
+                ))
+            }
+        }
         GuardRequest::BrokerFileRead { path, .. } => {
             let anchored = anchor_scope_path(path, base_dir)?;
             let ok = scopes.iter().any(|s| match s {
@@ -435,10 +502,22 @@ pub struct GuardEngine {
     cfg: GuardRuntimeConfig,
     session_id: String,
     session_counter: u64,
+    provenance: ProvenanceLabel,
+    opaque_registry: OpaqueHandleRegistry,
+    active_escrow: Option<ActiveEscrow>,
 }
 
 impl Drop for GuardEngine {
     fn drop(&mut self) {
+        if let Some(escrow) = self.active_escrow.take() {
+            let tx_id = escrow.tx_id.clone();
+            let _ = escrow.shadow.rollback();
+            self.log_event(AuditEvent::EscrowRolledBack {
+                session_id: self.session_id.clone(),
+                tx_id,
+                reason: "guard engine dropped before commit".into(),
+            });
+        }
         self.log_event(AuditEvent::Checkpoint);
     }
 }
@@ -450,6 +529,9 @@ impl GuardEngine {
             cfg,
             session_id: session_id.clone(),
             session_counter: 0,
+            provenance: ProvenanceLabel::new_trusted(),
+            opaque_registry: OpaqueHandleRegistry::new(),
+            active_escrow: None,
         };
         let (arch, _) = engine_identity();
         engine.log_event(AuditEvent::SessionStarted {
@@ -462,6 +544,162 @@ impl GuardEngine {
 
     pub fn policy(&self) -> &CompiledPolicy {
         &self.cfg.policy
+    }
+
+    pub fn effective_policy(&self) -> CompiledPolicy {
+        match self.cfg.session_state.as_ref() {
+            Some(state) if self.cfg.policy.manifest.session.is_some() => {
+                self.cfg.policy.with_session_phase(state.current())
+            }
+            _ => self.cfg.policy.clone(),
+        }
+    }
+
+    pub fn current_session_phase(&self) -> SessionPhase {
+        self.cfg
+            .session_state
+            .as_ref()
+            .map(SessionState::current)
+            .unwrap_or(SessionPhase::Run)
+    }
+
+    pub fn provenance(&self) -> &ProvenanceLabel {
+        &self.provenance
+    }
+
+    fn is_tainted(&self, policy: &CompiledPolicy) -> bool {
+        policy.manifest.provenance.enabled
+            && self.provenance.integrity == IntegrityLevel::Untrusted
+    }
+
+    fn provenance_digest_if_enabled(&self, policy: &CompiledPolicy) -> Option<String> {
+        policy
+            .manifest
+            .provenance
+            .enabled
+            .then(|| self.provenance.digest_hex())
+    }
+
+    fn ratchet_provenance(
+        &mut self,
+        integrity: Option<IntegrityLevel>,
+        confidentiality: Option<ConfidentialityLevel>,
+        source: impl Into<String>,
+    ) {
+        let src = source.into();
+        let prev_integrity = self.provenance.integrity;
+        let prev_conf = self.provenance.confidentiality;
+        let prev_digest = self.provenance.digest_hex();
+
+        if let Some(i) = integrity {
+            self.provenance.integrity = self.provenance.integrity.join(i);
+        }
+        if let Some(c) = confidentiality {
+            self.provenance.confidentiality = self.provenance.confidentiality.join(c);
+        }
+        self.provenance.record_source(src.clone());
+        let new_digest = self.provenance.digest_hex();
+        if prev_integrity != self.provenance.integrity
+            || prev_conf != self.provenance.confidentiality
+            || prev_digest != new_digest
+        {
+            self.log_event(AuditEvent::ProvenanceRatcheted {
+                session_id: self.session_id.clone(),
+                integrity: self.provenance.integrity.as_str().to_string(),
+                confidentiality: self.provenance.confidentiality.as_str().to_string(),
+                source: src,
+                provenance_digest_hex: new_digest,
+            });
+        }
+    }
+
+    fn remap_path_into_escrow(&self, raw_path: &str, shadow_dir: &Path) -> String {
+        let p = Path::new(raw_path);
+        if !p.is_absolute() {
+            return raw_path.to_string();
+        }
+        let Ok(raw_norm) = normalize_host_lexical_path(raw_path) else {
+            return raw_path.to_string();
+        };
+        let mut bases = Vec::new();
+        if let Ok(b) = normalize_host_lexical_path(&self.cfg.base_dir.to_string_lossy()) {
+            bases.push(b);
+        }
+        if let Ok(cb) = canonicalize_if_exists(self.cfg.base_dir.clone()) {
+            if let Ok(cb_norm) = normalize_host_lexical_path(&cb.to_string_lossy()) {
+                if !bases.contains(&cb_norm) {
+                    bases.push(cb_norm);
+                }
+            }
+        }
+        for base in bases {
+            if is_host_prefix_match(&raw_norm, &base) {
+                let base_trimmed = base.trim_end_matches(['\\', '/']);
+                let suffix = raw_norm
+                    .get(base_trimmed.len()..)
+                    .unwrap_or("")
+                    .trim_start_matches(['\\', '/']);
+                let remapped = if suffix.is_empty() {
+                    shadow_dir.to_path_buf()
+                } else {
+                    shadow_dir.join(suffix)
+                };
+                return normalize_host_lexical_path(&remapped.to_string_lossy())
+                    .unwrap_or_else(|_| remapped.to_string_lossy().into_owned());
+            }
+        }
+        raw_path.to_string()
+    }
+
+    fn remap_policy_into_escrow(&self, policy: &CompiledPolicy, shadow_dir: &Path) -> CompiledPolicy {
+        let mut out = policy.clone();
+        for root in &mut out.read_roots {
+            *root = self.remap_path_into_escrow(root, shadow_dir);
+        }
+        for root in &mut out.write_roots {
+            *root = self.remap_path_into_escrow(root, shadow_dir);
+        }
+        out
+    }
+
+    fn open_escrow(&mut self, label: Option<String>) -> Result<EscrowBeginPayload, GuardResponse> {
+        if self.active_escrow.is_some() {
+            return Err(GuardResponse::Error {
+                code: "escrow_already_active".into(),
+                message: "an escrow transaction is already active; commit or rollback first".into(),
+            });
+        }
+        let shadow = match ShadowWorkspace::create(&self.cfg.base_dir) {
+            Ok(s) => s,
+            Err(PlatformError::ReparseBlocked(r)) => {
+                return Err(GuardResponse::denied(r, None));
+            }
+            Err(e) => {
+                return Err(GuardResponse::Error {
+                    code: "escrow_begin_error".into(),
+                    message: e.to_string(),
+                });
+            }
+        };
+        let tx_id = Uuid::new_v4().to_string();
+        let strategy = shadow.strategy();
+        let shadow_dir_str = shadow.shadow_dir().to_string_lossy().into_owned();
+        self.active_escrow = Some(ActiveEscrow {
+            tx_id: tx_id.clone(),
+            label: label.clone(),
+            shadow,
+        });
+        self.log_event(AuditEvent::EscrowStarted {
+            session_id: self.session_id.clone(),
+            tx_id: tx_id.clone(),
+            strategy: format!("{strategy:?}"),
+        });
+        Ok(EscrowBeginPayload {
+            tx_id,
+            strategy,
+            shadow_dir: shadow_dir_str,
+            label,
+        })
     }
 
     pub fn set_isolation_override(&mut self, isolation: IsolationLevel) {
@@ -562,10 +800,10 @@ impl GuardEngine {
             unix_now_secs(),
         )
         .map_err(|e| format!("WardCert verification failed: {e}"))?;
-        if self.cfg.policy.manifest.execution.isolation < claim.min_isolation {
+        if self.effective_policy().manifest.execution.isolation < claim.min_isolation {
             return Err(format!(
                 "WardCert requires at least {:?} isolation, policy is {:?}",
-                claim.min_isolation, self.cfg.policy.manifest.execution.isolation
+                claim.min_isolation, self.effective_policy().manifest.execution.isolation
             ));
         }
         if let Some(required_arch) = claim.arch_constraint {
@@ -609,7 +847,10 @@ impl GuardEngine {
             GuardRequest::BrokerFileRead { cert_chain, .. }
             | GuardRequest::BrokerFileWrite { cert_chain, .. }
             | GuardRequest::RunTool { cert_chain, .. }
-            | GuardRequest::HttpFetch { cert_chain, .. } => {
+            | GuardRequest::HttpFetch { cert_chain, .. }
+            | GuardRequest::OpaqueMint { cert_chain, .. }
+            | GuardRequest::EscrowBegin { cert_chain, .. }
+            | GuardRequest::EscrowCommit { cert_chain, .. } => {
                 if let Err(reason) = self.verify_request_cert(cert_chain.as_ref(), &req) {
                     self.log_event(AuditEvent::PolicyDecision {
                         action: "cert_check".into(),
@@ -622,7 +863,13 @@ impl GuardEngine {
                     );
                 }
             }
-            GuardRequest::Health | GuardRequest::CapabilityLearn => {}
+            GuardRequest::Health
+            | GuardRequest::CapabilityLearn
+            | GuardRequest::ProvenanceStatus
+            | GuardRequest::OpaqueInspect { .. }
+            | GuardRequest::EscrowStatus
+            | GuardRequest::EscrowRollback
+            | GuardRequest::SessionAdvancePhase { .. } => {}
         }
 
         match req {
@@ -647,26 +894,21 @@ impl GuardEngine {
             GuardRequest::CapabilityLearn => match probe_capabilities() {
                 Ok(caps) => {
                     let (arch, abi) = engine_identity();
+                    let policy = self.effective_policy();
                     let payload = CapabilityLearnPayload {
                         distro: arch.distro_tag().into(),
                         abi_version: abi,
-                        policy_name: self.cfg.policy.manifest.name.clone(),
-                        isolation: format!("{:?}", self.cfg.policy.manifest.execution.isolation),
-                        arch_mode: format!("{:?}", self.cfg.policy.manifest.architecture.mode),
-                        read_roots: self.cfg.policy.read_roots.clone(),
-                        write_roots: self.cfg.policy.write_roots.clone(),
-                        allowed_destinations: self
-                            .cfg
-                            .policy
-                            .manifest
-                            .network
-                            .allowed_destinations
-                            .clone(),
-                        allowed_grants: self.cfg.policy.manifest.credentials.allowed_grants.clone(),
-                        deny_scripts: self.cfg.policy.manifest.execution.deny_scripts,
-                        deny_lolbins: self.cfg.policy.manifest.execution.deny_lolbins,
-                        acg_enabled: self.cfg.policy.manifest.execution.acg,
-                        cet_enabled: self.cfg.policy.manifest.execution.cet_shadow_stack,
+                        policy_name: policy.manifest.name.clone(),
+                        isolation: format!("{:?}", policy.manifest.execution.isolation),
+                        arch_mode: format!("{:?}", policy.manifest.architecture.mode),
+                        read_roots: policy.read_roots.clone(),
+                        write_roots: policy.write_roots.clone(),
+                        allowed_destinations: policy.manifest.network.allowed_destinations.clone(),
+                        allowed_grants: policy.manifest.credentials.allowed_grants.clone(),
+                        deny_scripts: policy.manifest.execution.deny_scripts,
+                        deny_lolbins: policy.manifest.execution.deny_lolbins,
+                        acg_enabled: policy.manifest.execution.acg,
+                        cet_enabled: policy.manifest.execution.cet_shadow_stack,
                         capabilities: caps,
                     };
                     GuardResponse::Ok {
@@ -678,149 +920,86 @@ impl GuardEngine {
                     message: format!("Zig engine probe failed with code {code}"),
                 },
             },
-            GuardRequest::BrokerFileRead {
-                path, max_bytes, ..
-            } => {
-                let act = format!("fs_read:{path}");
-                let digest = compute_argv_digest_hex("fs_read", std::slice::from_ref(&path));
-                let action_id = match self.record_intent(&act, &digest, "host_broker") {
-                    Ok(id) => id,
-                    Err(resp) => return resp,
+            GuardRequest::ProvenanceStatus => {
+                let payload = ProvenanceStatusPayload {
+                    label: self.provenance.clone(),
+                    provenance_digest_hex: self.provenance.digest_hex(),
+                    active_handles: self.opaque_registry.active_len(),
+                    session_phase: self.current_session_phase(),
+                    escrow_active: self.active_escrow.is_some(),
                 };
-                let limit = max_bytes.unwrap_or(1024 * 1024);
-                match broker_read(&self.cfg.policy, &self.cfg.base_dir, &path, limit) {
-                    Ok(res) => {
-                        self.record_outcome(
-                            action_id,
-                            &act,
-                            "allow",
-                            "within workspace roots & reparse-verified",
-                            Some(0),
-                        );
-                        self.log_event(AuditEvent::PolicyDecision {
-                            action: format!("fs_read:{}", res.canonical_path),
-                            decision: "allow".into(),
-                            reason: "within workspace roots & reparse-verified".into(),
-                        });
-                        let payload = FileReadPayload {
-                            canonical_path: res.canonical_path,
-                            content_b64: B64.encode(&res.bytes),
-                            bytes_read: res.bytes.len(),
-                            truncated: res.truncated,
-                        };
-                        GuardResponse::Ok {
-                            payload: serde_json::to_value(payload).unwrap_or_default(),
-                        }
-                    }
-                    Err(BrokerError::Denied(r)) | Err(BrokerError::ReparseBlocked(r)) => {
-                        self.record_outcome(action_id, &act, "deny", &r, None);
-                        self.log_event(AuditEvent::PolicyDecision {
-                            action: act,
-                            decision: "deny".into(),
-                            reason: r.clone(),
-                        });
-                        GuardResponse::denied(
-                            r,
-                            Some("Ensure path is inside [filesystem].workspace_read and symlink-free.".into()),
-                        )
-                    }
-                    Err(e) => GuardResponse::Error {
-                        code: "broker_read_error".into(),
-                        message: e.to_string(),
-                    },
+                GuardResponse::Ok {
+                    payload: serde_json::to_value(payload).unwrap_or_default(),
                 }
             }
+            GuardRequest::SessionAdvancePhase { target_phase } => {
+                self.handle_session_advance_phase(target_phase)
+            }
+            GuardRequest::OpaqueMint {
+                content_b64,
+                allowed_hosts,
+                allow_fs_write,
+                ttl_secs,
+                ..
+            } => self.handle_opaque_mint(content_b64, allowed_hosts, allow_fs_write, ttl_secs),
+            GuardRequest::OpaqueInspect { handle } => match self
+                .opaque_registry
+                .inspect(&handle, unix_now_secs())
+            {
+                Ok(meta) => {
+                    let payload = OpaqueInspectPayload {
+                        handle: meta.handle,
+                        byte_len: meta.byte_len,
+                        label: meta.label,
+                        allowed_hosts: meta.allowed_hosts,
+                        allow_fs_write: meta.allow_fs_write,
+                        expires_at_secs: meta.expires_at_secs,
+                    };
+                    GuardResponse::Ok {
+                        payload: serde_json::to_value(payload).unwrap_or_default(),
+                    }
+                }
+                Err(reason) => {
+                    self.log_event(AuditEvent::ProvenanceViolation {
+                        session_id: self.session_id.clone(),
+                        action: format!("opaque_inspect:{handle}"),
+                        reason: reason.clone(),
+                    });
+                    GuardResponse::denied(reason, None)
+                }
+            },
+            GuardRequest::EscrowBegin { label, .. } => match self.open_escrow(label) {
+                Ok(payload) => GuardResponse::Ok {
+                    payload: serde_json::to_value(payload).unwrap_or_default(),
+                },
+                Err(resp) => resp,
+            },
+            GuardRequest::EscrowStatus => self.handle_escrow_status(),
+            GuardRequest::EscrowCommit {
+                approval_ticket_id, ..
+            } => self.handle_escrow_commit(approval_ticket_id),
+            GuardRequest::EscrowRollback => self.handle_escrow_rollback(),
+            GuardRequest::BrokerFileRead {
+                path,
+                max_bytes,
+                as_opaque_handle,
+                allowed_hosts,
+                allow_fs_write,
+                ..
+            } => self.handle_broker_file_read(
+                path,
+                max_bytes,
+                as_opaque_handle,
+                allowed_hosts,
+                allow_fs_write,
+            ),
             GuardRequest::BrokerFileWrite {
                 path,
                 content_b64,
                 append,
                 approval_ticket_id,
                 ..
-            } => {
-                let bytes = match B64.decode(&content_b64) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return GuardResponse::Error {
-                            code: "invalid_base64".into(),
-                            message: e.to_string(),
-                        }
-                    }
-                };
-                let act = format!("fs_write:{path}");
-                let digest = compute_argv_digest_hex("fs_write", std::slice::from_ref(&path));
-                let action_id = match self.record_intent(&act, &digest, "host_broker") {
-                    Ok(id) => id,
-                    Err(resp) => return resp,
-                };
-                match broker_write(
-                    &self.cfg.policy,
-                    &self.cfg.base_dir,
-                    self.cfg.approvals.as_ref(),
-                    approval_ticket_id,
-                    &path,
-                    &bytes,
-                    append,
-                    unix_now_secs(),
-                ) {
-                    Ok(res) => {
-                        self.record_outcome(
-                            action_id,
-                            &act,
-                            "allow",
-                            "reparse-verified workspace write",
-                            Some(0),
-                        );
-                        self.log_event(AuditEvent::PolicyDecision {
-                            action: format!("fs_write:{}", res.canonical_path),
-                            decision: "allow".into(),
-                            reason: "reparse-verified workspace write".into(),
-                        });
-                        let payload = FileWritePayload {
-                            canonical_path: res.canonical_path,
-                            bytes_written: res.bytes_written,
-                            append,
-                        };
-                        GuardResponse::Ok {
-                            payload: serde_json::to_value(payload).unwrap_or_default(),
-                        }
-                    }
-                    Err(BrokerError::ApprovalRequired {
-                        ticket_id,
-                        digest_hex,
-                        scope_key,
-                        reason,
-                    }) => {
-                        self.record_outcome(action_id, &act, "require_approval", &reason, None);
-                        self.log_event(AuditEvent::PolicyDecision {
-                            action: act,
-                            decision: "require_approval".into(),
-                            reason: reason.clone(),
-                        });
-                        GuardResponse::ApprovalRequired {
-                            ticket_id,
-                            action_digest_hex: digest_hex,
-                            scope_key,
-                            reason,
-                        }
-                    }
-                    Err(BrokerError::Denied(r)) | Err(BrokerError::ReparseBlocked(r)) => {
-                        self.record_outcome(action_id, &act, "deny", &r, None);
-                        self.log_event(AuditEvent::PolicyDecision {
-                            action: act,
-                            decision: "deny".into(),
-                            reason: r.clone(),
-                        });
-                        GuardResponse::denied(
-                            r,
-                            Some("Ensure path is inside [filesystem].workspace_write and obtain approval if required.".into()),
-                        )
-                    }
-                    Err(e) => GuardResponse::Error {
-                        code: "broker_write_error".into(),
-                        message: e.to_string(),
-                    },
-                }
-            }
+            } => self.handle_broker_file_write(path, content_b64, append, approval_ticket_id),
             GuardRequest::RunTool {
                 executable,
                 args,
@@ -860,6 +1039,750 @@ impl GuardEngine {
         }
     }
 
+    fn handle_session_advance_phase(&mut self, target_phase: SessionPhase) -> GuardResponse {
+        let prev = self.current_session_phase();
+        if let Some(ref mut state) = self.cfg.session_state {
+            if let Err(err) = state.transition(target_phase) {
+                self.log_event(AuditEvent::ProvenanceViolation {
+                    session_id: self.session_id.clone(),
+                    action: "session_advance_phase".into(),
+                    reason: err.clone(),
+                });
+                return GuardResponse::denied(
+                    err,
+                    Some("Session phase transitions are strictly one-way (setup -> run).".into()),
+                );
+            }
+        } else if target_phase == SessionPhase::Setup {
+            let err = "cannot transition session backwards from Run to Setup phase".to_string();
+            self.log_event(AuditEvent::ProvenanceViolation {
+                session_id: self.session_id.clone(),
+                action: "session_advance_phase".into(),
+                reason: err.clone(),
+            });
+            return GuardResponse::denied(
+                err,
+                Some("Session phase transitions are strictly one-way (setup -> run).".into()),
+            );
+        }
+
+        if prev != target_phase {
+            let from_phase = match prev {
+                SessionPhase::Setup => "setup",
+                SessionPhase::Run => "run",
+            };
+            let to_phase = match target_phase {
+                SessionPhase::Setup => "setup",
+                SessionPhase::Run => "run",
+            };
+            self.log_event(AuditEvent::SessionPhaseChanged {
+                session_id: self.session_id.clone(),
+                from_phase: from_phase.into(),
+                to_phase: to_phase.into(),
+            });
+        }
+        let payload = SessionAdvancePhasePayload {
+            previous_phase: prev,
+            current_phase: target_phase,
+        };
+        GuardResponse::Ok {
+            payload: serde_json::to_value(payload).unwrap_or_default(),
+        }
+    }
+
+    fn handle_opaque_mint(
+        &mut self,
+        content_b64: String,
+        allowed_hosts: Vec<String>,
+        allow_fs_write: bool,
+        ttl_secs: Option<u64>,
+    ) -> GuardResponse {
+        let bytes = match B64.decode(&content_b64) {
+            Ok(b) => b,
+            Err(e) => {
+                return GuardResponse::Error {
+                    code: "invalid_base64".into(),
+                    message: e.to_string(),
+                }
+            }
+        };
+        let mut label = ProvenanceLabel::new_trusted();
+        label.integrity = self.provenance.integrity;
+        label.confidentiality = ConfidentialityLevel::VaultSecret;
+        label.record_source("opaque_mint");
+
+        match self.opaque_registry.mint(
+            bytes,
+            label,
+            allowed_hosts,
+            allow_fs_write,
+            unix_now_secs(),
+            ttl_secs,
+        ) {
+            Ok(meta) => {
+                self.log_event(AuditEvent::OpaqueHandleMinted {
+                    session_id: self.session_id.clone(),
+                    handle_id: meta.handle.clone(),
+                    confidentiality: meta.label.confidentiality.as_str().to_string(),
+                    byte_len: meta.byte_len as u64,
+                });
+                let payload = OpaqueMintPayload {
+                    handle: meta.handle,
+                    byte_len: meta.byte_len,
+                    label: meta.label,
+                    allowed_hosts: meta.allowed_hosts,
+                    allow_fs_write: meta.allow_fs_write,
+                    expires_at_secs: meta.expires_at_secs,
+                };
+                GuardResponse::Ok {
+                    payload: serde_json::to_value(payload).unwrap_or_default(),
+                }
+            }
+            Err(msg) => GuardResponse::Error {
+                code: "opaque_mint_error".into(),
+                message: msg,
+            },
+        }
+    }
+
+    fn handle_escrow_status(&self) -> GuardResponse {
+        let Some(ref escrow) = self.active_escrow else {
+            let payload = EscrowStatusPayload {
+                active: false,
+                tx_id: None,
+                strategy: None,
+                label: None,
+                diff: None,
+            };
+            return GuardResponse::Ok {
+                payload: serde_json::to_value(payload).unwrap_or_default(),
+            };
+        };
+        match escrow.shadow.diff() {
+            Ok(diff) => {
+                let payload = EscrowStatusPayload {
+                    active: true,
+                    tx_id: Some(escrow.tx_id.clone()),
+                    strategy: Some(escrow.shadow.strategy()),
+                    label: escrow.label.clone(),
+                    diff: Some(diff),
+                };
+                GuardResponse::Ok {
+                    payload: serde_json::to_value(payload).unwrap_or_default(),
+                }
+            }
+            Err(PlatformError::ReparseBlocked(r)) => GuardResponse::denied(r, None),
+            Err(e) => GuardResponse::Error {
+                code: "escrow_diff_error".into(),
+                message: e.to_string(),
+            },
+        }
+    }
+
+    fn handle_escrow_rollback(&mut self) -> GuardResponse {
+        let Some(escrow) = self.active_escrow.take() else {
+            return GuardResponse::Error {
+                code: "no_active_escrow".into(),
+                message: "no active escrow transaction to roll back".into(),
+            };
+        };
+        let tx_id = escrow.tx_id.clone();
+        match escrow.shadow.rollback() {
+            Ok(()) => {
+                self.log_event(AuditEvent::EscrowRolledBack {
+                    session_id: self.session_id.clone(),
+                    tx_id: tx_id.clone(),
+                    reason: "explicit rollback".into(),
+                });
+                let payload = EscrowRollbackPayload {
+                    tx_id,
+                    rolled_back: true,
+                };
+                GuardResponse::Ok {
+                    payload: serde_json::to_value(payload).unwrap_or_default(),
+                }
+            }
+            Err(e) => GuardResponse::Error {
+                code: "escrow_rollback_error".into(),
+                message: e.to_string(),
+            },
+        }
+    }
+
+    fn handle_escrow_commit(&mut self, approval_ticket_id: Option<Uuid>) -> GuardResponse {
+        let Some(ref escrow_ref) = self.active_escrow else {
+            return GuardResponse::Error {
+                code: "no_active_escrow".into(),
+                message: "no active escrow transaction to commit".into(),
+            };
+        };
+        let tx_id = escrow_ref.tx_id.clone();
+        let act = format!("escrow_commit:{tx_id}");
+        let digest = compute_argv_digest_hex("escrow_commit", std::slice::from_ref(&tx_id));
+        let action_id = match self.record_intent(&act, &digest, "cow_escrow") {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+
+        let policy = self.effective_policy();
+        if self.is_tainted(&policy) && policy.manifest.provenance.deny_mutating_when_tainted {
+            let reason = "escrow_commit denied while session provenance is untrusted".to_string();
+            self.log_event(AuditEvent::ProvenanceViolation {
+                session_id: self.session_id.clone(),
+                action: act.clone(),
+                reason: reason.clone(),
+            });
+            self.record_outcome(action_id, &act, "deny", &reason, None);
+            return GuardResponse::denied(reason, None);
+        }
+
+        let diff = match self
+            .active_escrow
+            .as_ref()
+            .expect("escrow present")
+            .shadow
+            .diff()
+        {
+            Ok(d) => d,
+            Err(PlatformError::ReparseBlocked(r)) => {
+                self.log_event(AuditEvent::ProvenanceViolation {
+                    session_id: self.session_id.clone(),
+                    action: act.clone(),
+                    reason: r.clone(),
+                });
+                self.record_outcome(action_id, &act, "deny", &r, None);
+                return GuardResponse::denied(r, None);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.record_outcome(action_id, &act, "error", &msg, None);
+                return GuardResponse::Error {
+                    code: "escrow_diff_error".into(),
+                    message: msg,
+                };
+            }
+        };
+
+        // Re-validate every diff path against host policy, denied prefixes, operator_forbid, and reparse points.
+        let write_roots: Vec<String> = policy
+            .write_roots
+            .iter()
+            .flat_map(|raw| {
+                let p = Path::new(raw);
+                let joined = if p.is_absolute() {
+                    p.to_path_buf()
+                } else if raw == "." {
+                    self.cfg.base_dir.clone()
+                } else {
+                    self.cfg.base_dir.join(p)
+                };
+                let mut out = Vec::new();
+                if let Ok(lex) = normalize_host_lexical_path(&joined.to_string_lossy()) {
+                    out.push(lex);
+                }
+                if let Ok(canon) = canonicalize_if_exists(joined) {
+                    if let Ok(cn) = normalize_host_lexical_path(&canon.to_string_lossy()) {
+                        if !out.contains(&cn) {
+                            out.push(cn);
+                        }
+                    }
+                }
+                out
+            })
+            .collect();
+
+        let shadow_root = self
+            .active_escrow
+            .as_ref()
+            .expect("escrow present")
+            .shadow
+            .shadow_dir()
+            .to_path_buf();
+
+        for entry in diff
+            .added
+            .iter()
+            .chain(diff.modified.iter())
+            .chain(diff.deleted.iter())
+        {
+            if let Err(e) = validate_safe_host_path(&entry.rel_path) {
+                let msg = e.to_string();
+                self.record_outcome(action_id, &act, "deny", &msg, None);
+                return GuardResponse::denied(msg, None);
+            }
+            let host_path = self.cfg.base_dir.join(&entry.rel_path);
+            let host_norm = match normalize_host_lexical_path(&host_path.to_string_lossy()) {
+                Ok(n) => n,
+                Err(e) => {
+                    let msg = e.to_string();
+                    self.record_outcome(action_id, &act, "deny", &msg, None);
+                    return GuardResponse::denied(msg, None);
+                }
+            };
+            for forbidden in &policy.manifest.operator_forbid.paths {
+                let f_norm =
+                    normalize_host_lexical_path(forbidden).unwrap_or_else(|_| forbidden.clone());
+                if is_host_prefix_match(&host_norm, &f_norm) {
+                    let msg = format!(
+                        "escrow commit blocked by operator_forbid path '{forbidden}' on '{}'",
+                        entry.rel_path
+                    );
+                    self.record_outcome(action_id, &act, "deny", &msg, None);
+                    return GuardResponse::denied(msg, None);
+                }
+            }
+            if let Err(e) = check_denied_prefixes(&policy, &self.cfg.base_dir, &host_norm) {
+                let msg = e.to_string();
+                self.record_outcome(action_id, &act, "deny", &msg, None);
+                return GuardResponse::denied(msg, None);
+            }
+            if !write_roots
+                .iter()
+                .any(|root| is_host_prefix_match(&host_norm, root))
+            {
+                let msg = format!(
+                    "escrow diff entry '{}' falls outside authorized [filesystem].workspace_write",
+                    entry.rel_path
+                );
+                self.record_outcome(action_id, &act, "deny", &msg, None);
+                return GuardResponse::denied(msg, None);
+            }
+            let shadow_entry = shadow_root.join(&entry.rel_path);
+            if let Err(e) = verify_no_reparse_from_root(&shadow_root, &shadow_entry) {
+                let msg = e.to_string();
+                self.log_event(AuditEvent::ProvenanceViolation {
+                    session_id: self.session_id.clone(),
+                    action: act.clone(),
+                    reason: msg.clone(),
+                });
+                self.record_outcome(action_id, &act, "deny", &msg, None);
+                return GuardResponse::denied(msg, None);
+            }
+            if let Err(e) = verify_no_reparse_from_root(&self.cfg.base_dir, &host_path) {
+                let msg = e.to_string();
+                self.log_event(AuditEvent::ProvenanceViolation {
+                    session_id: self.session_id.clone(),
+                    action: act.clone(),
+                    reason: msg.clone(),
+                });
+                self.record_outcome(action_id, &act, "deny", &msg, None);
+                return GuardResponse::denied(msg, None);
+            }
+        }
+
+        let tainted_approval =
+            self.is_tainted(&policy) && policy.manifest.provenance.require_approval_when_tainted;
+        let commit_approval = policy.manifest.provenance.require_approval_on_escrow_commit;
+        if tainted_approval || commit_approval {
+            let Some(ref store) = self.cfg.approvals else {
+                let msg = "escrow_commit requires approval without active ApprovalStore".to_string();
+                self.record_outcome(action_id, &act, "deny", &msg, None);
+                return GuardResponse::denied(msg, None);
+            };
+            let scope_key = if tainted_approval {
+                format!("taint:escrow_commit:{tx_id}")
+            } else {
+                format!("escrow_commit:{tx_id}")
+            };
+            let reason = if tainted_approval {
+                "session tainted by untrusted provenance; explicit approval required to commit escrow".to_string()
+            } else {
+                "policy requires explicit approval on escrow commit".to_string()
+            };
+            let synthetic_action = ActionRequest::FsWrite {
+                path: format!("escrow://{tx_id}"),
+            };
+            let mut binding = Vec::with_capacity(128);
+            binding.extend_from_slice(diff.diff_digest_hex.as_bytes());
+            if let Some(ref prov) = self.provenance_digest_if_enabled(&policy) {
+                binding.push(0);
+                binding.extend_from_slice(prov.as_bytes());
+            }
+            let approval_digest = match compute_bound_action_digest(
+                &synthetic_action,
+                &policy.manifest.name,
+                &scope_key,
+                &binding,
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    return GuardResponse::Error {
+                        code: "digest_error".into(),
+                        message: e.to_string(),
+                    }
+                }
+            };
+            if let Some(tid) = approval_ticket_id {
+                if let Err(e) = store.consume(tid, approval_digest, unix_now_secs()) {
+                    let msg = format!("approval verification failed: {e}");
+                    self.record_outcome(action_id, &act, "deny", &msg, None);
+                    return GuardResponse::denied(msg, None);
+                }
+            } else {
+                match store.submit_request(
+                    approval_digest,
+                    &scope_key,
+                    &reason,
+                    unix_now_secs(),
+                    policy.manifest.approvals.default_ttl_secs,
+                ) {
+                    Ok(ticket) => {
+                        self.record_outcome(action_id, &act, "require_approval", &reason, None);
+                        self.log_event(AuditEvent::PolicyDecision {
+                            action: act,
+                            decision: "require_approval".into(),
+                            reason: reason.clone(),
+                        });
+                        return GuardResponse::ApprovalRequired {
+                            ticket_id: ticket.ticket_id,
+                            action_digest_hex: ticket.action_digest_hex,
+                            scope_key,
+                            reason,
+                        };
+                    }
+                    Err(e) => {
+                        return GuardResponse::Error {
+                            code: "approval_store_error".into(),
+                            message: e.to_string(),
+                        }
+                    }
+                }
+            }
+        }
+
+        let escrow = self.active_escrow.take().expect("escrow present");
+        match escrow.shadow.commit() {
+            Ok(report) => {
+                let files_changed = (report.files_written + report.files_deleted) as u64;
+                self.log_event(AuditEvent::EscrowCommitted {
+                    session_id: self.session_id.clone(),
+                    tx_id: tx_id.clone(),
+                    files_changed,
+                    diff_digest_hex: report.diff_digest_hex.clone(),
+                });
+                self.record_outcome(
+                    action_id,
+                    &act,
+                    "allow",
+                    "escrow committed atomically",
+                    Some(0),
+                );
+                let payload = EscrowCommitPayload { tx_id, report };
+                GuardResponse::Ok {
+                    payload: serde_json::to_value(payload).unwrap_or_default(),
+                }
+            }
+            Err(PlatformError::ReparseBlocked(r)) => {
+                self.log_event(AuditEvent::ProvenanceViolation {
+                    session_id: self.session_id.clone(),
+                    action: act.clone(),
+                    reason: r.clone(),
+                });
+                self.record_outcome(action_id, &act, "deny", &r, None);
+                GuardResponse::denied(r, None)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.record_outcome(action_id, &act, "error", &msg, None);
+                GuardResponse::Error {
+                    code: "escrow_commit_error".into(),
+                    message: msg,
+                }
+            }
+        }
+    }
+
+    fn handle_broker_file_read(
+        &mut self,
+        path: String,
+        max_bytes: Option<usize>,
+        as_opaque_handle: bool,
+        allowed_hosts: Vec<String>,
+        allow_fs_write: Option<bool>,
+    ) -> GuardResponse {
+        let act = format!("fs_read:{path}");
+        let digest = compute_argv_digest_hex("fs_read", std::slice::from_ref(&path));
+        let action_id = match self.record_intent(&act, &digest, "host_broker") {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+        let limit = max_bytes.unwrap_or(1024 * 1024);
+        let base_policy = self.effective_policy();
+        let (eff_policy, eff_base_dir, eff_path) = if let Some(ref escrow) = self.active_escrow {
+            let sdir = canonicalize_if_exists(escrow.shadow.shadow_dir().to_path_buf())
+                .unwrap_or_else(|_| escrow.shadow.shadow_dir().to_path_buf());
+            (
+                self.remap_policy_into_escrow(&base_policy, &sdir),
+                sdir.clone(),
+                self.remap_path_into_escrow(&path, &sdir),
+            )
+        } else {
+            (base_policy, self.cfg.base_dir.clone(), path)
+        };
+
+        match broker_read(&eff_policy, &eff_base_dir, &eff_path, limit) {
+            Ok(res) => {
+                self.ratchet_provenance(
+                    None,
+                    Some(ConfidentialityLevel::WorkspaceConfidential),
+                    format!("fs:{}", res.canonical_path),
+                );
+                let prov_digest = self.provenance_digest_if_enabled(&eff_policy);
+                if as_opaque_handle {
+                    let mut handle_label = self.provenance.clone();
+                    handle_label.confidentiality = handle_label
+                        .confidentiality
+                        .join(ConfidentialityLevel::WorkspaceConfidential);
+                    let meta = match self.opaque_registry.mint(
+                        res.bytes,
+                        handle_label,
+                        allowed_hosts,
+                        allow_fs_write.unwrap_or(true),
+                        unix_now_secs(),
+                        None,
+                    ) {
+                        Ok(m) => m,
+                        Err(msg) => {
+                            self.record_outcome(action_id, &act, "error", &msg, None);
+                            return GuardResponse::Error {
+                                code: "opaque_mint_error".into(),
+                                message: msg,
+                            };
+                        }
+                    };
+                    self.log_event(AuditEvent::OpaqueHandleMinted {
+                        session_id: self.session_id.clone(),
+                        handle_id: meta.handle.clone(),
+                        confidentiality: meta.label.confidentiality.as_str().to_string(),
+                        byte_len: meta.byte_len as u64,
+                    });
+                    self.record_outcome(
+                        action_id,
+                        &act,
+                        "allow",
+                        "within workspace roots & reparse-verified (opaque handle)",
+                        Some(0),
+                    );
+                    self.log_event(AuditEvent::PolicyDecision {
+                        action: format!("fs_read:{}", res.canonical_path),
+                        decision: "allow".into(),
+                        reason: "within workspace roots & reparse-verified (opaque handle)".into(),
+                    });
+                    let payload = FileReadPayload {
+                        canonical_path: res.canonical_path,
+                        content_b64: String::new(),
+                        bytes_read: meta.byte_len,
+                        truncated: res.truncated,
+                        opaque_handle: Some(meta.handle),
+                        provenance_digest_hex: prov_digest,
+                    };
+                    GuardResponse::Ok {
+                        payload: serde_json::to_value(payload).unwrap_or_default(),
+                    }
+                } else {
+                    self.record_outcome(
+                        action_id,
+                        &act,
+                        "allow",
+                        "within workspace roots & reparse-verified",
+                        Some(0),
+                    );
+                    self.log_event(AuditEvent::PolicyDecision {
+                        action: format!("fs_read:{}", res.canonical_path),
+                        decision: "allow".into(),
+                        reason: "within workspace roots & reparse-verified".into(),
+                    });
+                    let payload = FileReadPayload {
+                        canonical_path: res.canonical_path,
+                        content_b64: B64.encode(&res.bytes),
+                        bytes_read: res.bytes.len(),
+                        truncated: res.truncated,
+                        opaque_handle: None,
+                        provenance_digest_hex: prov_digest,
+                    };
+                    GuardResponse::Ok {
+                        payload: serde_json::to_value(payload).unwrap_or_default(),
+                    }
+                }
+            }
+            Err(BrokerError::Denied(r)) | Err(BrokerError::ReparseBlocked(r)) => {
+                self.record_outcome(action_id, &act, "deny", &r, None);
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: act,
+                    decision: "deny".into(),
+                    reason: r.clone(),
+                });
+                GuardResponse::denied(
+                    r,
+                    Some("Ensure path is inside [filesystem].workspace_read and symlink-free.".into()),
+                )
+            }
+            Err(e) => GuardResponse::Error {
+                code: "broker_read_error".into(),
+                message: e.to_string(),
+            },
+        }
+    }
+
+    fn handle_broker_file_write(
+        &mut self,
+        path: String,
+        content_b64: String,
+        append: bool,
+        approval_ticket_id: Option<Uuid>,
+    ) -> GuardResponse {
+        let raw_bytes = match B64.decode(&content_b64) {
+            Ok(b) => Zeroizing::new(b),
+            Err(e) => {
+                return GuardResponse::Error {
+                    code: "invalid_base64".into(),
+                    message: e.to_string(),
+                }
+            }
+        };
+        let act = format!("fs_write:{path}");
+        let digest = compute_argv_digest_hex("fs_write", std::slice::from_ref(&path));
+        let action_id = match self.record_intent(&act, &digest, "host_broker") {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+
+        let (deref_bytes, deref_handles) = match self
+            .opaque_registry
+            .dereference_for_fs_write(&raw_bytes, unix_now_secs())
+        {
+            Ok((b, handles)) => (Zeroizing::new(b), handles),
+            Err(reason) => {
+                self.log_event(AuditEvent::ProvenanceViolation {
+                    session_id: self.session_id.clone(),
+                    action: act.clone(),
+                    reason: reason.clone(),
+                });
+                self.record_outcome(action_id, &act, "deny", &reason, None);
+                return GuardResponse::denied(
+                    reason,
+                    Some("Present a valid, unexpired opaque handle with allow_fs_write=true.".into()),
+                );
+            }
+        };
+
+        let base_policy = self.effective_policy();
+        let tainted = self.is_tainted(&base_policy);
+        if tainted && base_policy.manifest.provenance.deny_mutating_when_tainted {
+            let reason = "mutating fs_write denied while session provenance is untrusted".to_string();
+            self.log_event(AuditEvent::ProvenanceViolation {
+                session_id: self.session_id.clone(),
+                action: act.clone(),
+                reason: reason.clone(),
+            });
+            self.record_outcome(action_id, &act, "deny", &reason, None);
+            return GuardResponse::denied(reason, None);
+        }
+
+        if self.active_escrow.is_none()
+            && base_policy.manifest.filesystem.workspace_mode == WorkspaceMode::Escrow
+        {
+            if let Err(resp) = self.open_escrow(Some("auto".into())) {
+                self.record_outcome(action_id, &act, "error", "auto-escrow open failed", None);
+                return resp;
+            }
+        }
+
+        let (eff_policy, eff_base_dir, eff_path) = if let Some(ref escrow) = self.active_escrow {
+            let sdir = canonicalize_if_exists(escrow.shadow.shadow_dir().to_path_buf())
+                .unwrap_or_else(|_| escrow.shadow.shadow_dir().to_path_buf());
+            (
+                self.remap_policy_into_escrow(&base_policy, &sdir),
+                sdir.clone(),
+                self.remap_path_into_escrow(&path, &sdir),
+            )
+        } else {
+            (base_policy, self.cfg.base_dir.clone(), path)
+        };
+
+        let prov_digest = self.provenance_digest_if_enabled(&eff_policy);
+        let require_taint_approval =
+            tainted && eff_policy.manifest.provenance.require_approval_when_tainted;
+
+        match broker_write_with_provenance(
+            &eff_policy,
+            &eff_base_dir,
+            self.cfg.approvals.as_ref(),
+            approval_ticket_id,
+            &eff_path,
+            &deref_bytes,
+            append,
+            unix_now_secs(),
+            prov_digest.as_deref().map(str::as_bytes),
+            require_taint_approval,
+        ) {
+            Ok(res) => {
+                for h in deref_handles {
+                    self.log_event(AuditEvent::OpaqueHandleDereferenced {
+                        session_id: self.session_id.clone(),
+                        handle_id: h,
+                        sink: format!("fs_write:{}", res.canonical_path),
+                    });
+                }
+                self.record_outcome(
+                    action_id,
+                    &act,
+                    "allow",
+                    "reparse-verified workspace write",
+                    Some(0),
+                );
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: format!("fs_write:{}", res.canonical_path),
+                    decision: "allow".into(),
+                    reason: "reparse-verified workspace write".into(),
+                });
+                let payload = FileWritePayload {
+                    canonical_path: res.canonical_path,
+                    bytes_written: res.bytes_written,
+                    append,
+                };
+                GuardResponse::Ok {
+                    payload: serde_json::to_value(payload).unwrap_or_default(),
+                }
+            }
+            Err(BrokerError::ApprovalRequired {
+                ticket_id,
+                digest_hex,
+                scope_key,
+                reason,
+            }) => {
+                self.record_outcome(action_id, &act, "require_approval", &reason, None);
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: act,
+                    decision: "require_approval".into(),
+                    reason: reason.clone(),
+                });
+                GuardResponse::ApprovalRequired {
+                    ticket_id,
+                    action_digest_hex: digest_hex,
+                    scope_key,
+                    reason,
+                }
+            }
+            Err(BrokerError::Denied(r)) | Err(BrokerError::ReparseBlocked(r)) => {
+                self.record_outcome(action_id, &act, "deny", &r, None);
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: act,
+                    decision: "deny".into(),
+                    reason: r.clone(),
+                });
+                GuardResponse::denied(
+                    r,
+                    Some("Ensure path is inside [filesystem].workspace_write and obtain approval if required.".into()),
+                )
+            }
+            Err(e) => GuardResponse::Error {
+                code: "broker_write_error".into(),
+                message: e.to_string(),
+            },
+        }
+    }
+
     fn deny_exec(&self, executable: &str, reason: String) -> GuardResponse {
         self.log_event(AuditEvent::PolicyDecision {
             action: format!("exec:{executable}"),
@@ -885,11 +1808,8 @@ impl GuardEngine {
     ) -> GuardResponse {
         let intent_act = format!("exec:{executable}");
         let argv_digest = compute_argv_digest_hex(&executable, &args);
-        let action_id = match self.record_intent(
-            &intent_act,
-            &argv_digest,
-            self.cfg.policy.manifest.execution.isolation.as_str(),
-        ) {
+        let eff_iso = self.effective_policy().manifest.execution.isolation.as_str();
+        let action_id = match self.record_intent(&intent_act, &argv_digest, eff_iso) {
             Ok(id) => id,
             Err(resp) => return resp,
         };
@@ -974,10 +1894,26 @@ impl GuardEngine {
             );
         }
 
+        let raw_policy = self.effective_policy();
+        let (eff_policy, eff_base_dir, eff_working_dir) = if let Some(ref escrow) = self.active_escrow {
+            let sdir = canonicalize_if_exists(escrow.shadow.shadow_dir().to_path_buf())
+                .unwrap_or_else(|_| escrow.shadow.shadow_dir().to_path_buf());
+            let remapped_wd = working_dir
+                .as_deref()
+                .map(|w| self.remap_path_into_escrow(w, &sdir));
+            (
+                self.remap_policy_into_escrow(&raw_policy, &sdir),
+                sdir,
+                remapped_wd,
+            )
+        } else {
+            (raw_policy, self.cfg.base_dir.clone(), working_dir)
+        };
+
         let cwd = match resolve_working_dir(
-            &self.cfg.base_dir,
-            working_dir.as_deref(),
-            &self.cfg.policy.manifest.execution.working_dir,
+            &eff_base_dir,
+            eff_working_dir.as_deref(),
+            &eff_policy.manifest.execution.working_dir,
         ) {
             Ok(p) => p,
             Err(reason) => return self.deny_exec(&executable, reason),
@@ -992,11 +1928,11 @@ impl GuardEngine {
             Ok(s) => s,
             Err(e) => return self.deny_exec(&executable, e.to_string()),
         };
-        if let Err(e) = check_denied_prefixes(&self.cfg.policy, &self.cfg.base_dir, &cwd_str) {
+        if let Err(e) = check_denied_prefixes(&eff_policy, &eff_base_dir, &cwd_str) {
             return self.deny_exec(&executable, e.to_string());
         }
         if !cert_authorized
-            && !is_path_within_policy_or_base(&self.cfg.policy, &self.cfg.base_dir, &cwd_str, true)
+            && !is_path_within_policy_or_base(&eff_policy, &eff_base_dir, &cwd_str, true)
         {
             return self.deny_exec(
                 &executable,
@@ -1024,11 +1960,11 @@ impl GuardEngine {
             Ok(s) => s,
             Err(e) => return self.deny_exec(&executable, e.to_string()),
         };
-        if let Err(e) = check_denied_prefixes(&self.cfg.policy, &self.cfg.base_dir, &exe_str) {
+        if let Err(e) = check_denied_prefixes(&eff_policy, &eff_base_dir, &exe_str) {
             return self.deny_exec(&exe_str, e.to_string());
         }
         if !cert_authorized
-            && !is_path_within_policy_or_base(&self.cfg.policy, &self.cfg.base_dir, &exe_str, false)
+            && !is_path_within_policy_or_base(&eff_policy, &eff_base_dir, &exe_str, false)
             && !is_trusted_system_exec_path(&exe_str)
         {
             return self.deny_exec(
@@ -1047,7 +1983,7 @@ impl GuardEngine {
         if binary_info
             .as_ref()
             .is_some_and(|b| b.format == BinaryFormat::ScriptOrRaw)
-            && self.cfg.policy.manifest.execution.deny_scripts
+            && eff_policy.manifest.execution.deny_scripts
         {
             return self.deny_exec(&exe_str, "non-executable script or raw file execution denied".into());
         }
@@ -1057,7 +1993,7 @@ impl GuardEngine {
             args: args.clone(),
         };
         let explained = evaluate_action_explained(
-            &self.cfg.policy,
+            &eff_policy,
             &action,
             Some(ExecContext {
                 host_os: TargetOs::host(),
@@ -1067,7 +2003,39 @@ impl GuardEngine {
             }),
         );
 
-        match explained.decision {
+        let mut decision = explained.decision;
+        if matches!(decision, Decision::Deny { .. }) {
+            if let Decision::Deny { reason } = decision {
+                self.log_event(AuditEvent::PolicyDecision {
+                    action: format!("exec:{exe_str}"),
+                    decision: "deny".into(),
+                    reason: reason.clone(),
+                });
+                return GuardResponse::denied(reason, explained.remediation);
+            }
+        }
+
+        if self.is_tainted(&eff_policy) {
+            if eff_policy.manifest.provenance.deny_mutating_when_tainted {
+                let reason =
+                    "mutating tool execution denied while session provenance is untrusted".to_string();
+                self.log_event(AuditEvent::ProvenanceViolation {
+                    session_id: self.session_id.clone(),
+                    action: format!("exec:{exe_str}"),
+                    reason: reason.clone(),
+                });
+                return self.deny_exec(&exe_str, reason);
+            } else if eff_policy.manifest.provenance.require_approval_when_tainted
+                && matches!(decision, Decision::Allow)
+            {
+                decision = Decision::RequireApproval {
+                    reason: "session tainted by untrusted provenance; explicit approval required for tool execution".into(),
+                    scope_key: format!("taint:exec:{exe_str}"),
+                };
+            }
+        }
+
+        match decision {
             Decision::Allow => {}
             Decision::Deny { reason } => {
                 self.log_event(AuditEvent::PolicyDecision {
@@ -1084,11 +2052,12 @@ impl GuardEngine {
                         "tool execution requires approval without active ApprovalStore".into(),
                     );
                 };
+                let prov_binding = self.provenance_digest_if_enabled(&eff_policy);
                 let digest = match compute_bound_action_digest(
                     &action,
-                    &self.cfg.policy.manifest.name,
+                    &eff_policy.manifest.name,
                     &scope_key,
-                    b"",
+                    prov_binding.as_deref().map(str::as_bytes).unwrap_or(b""),
                 ) {
                     Ok(d) => d,
                     Err(e) => {
@@ -1111,7 +2080,7 @@ impl GuardEngine {
                         &scope_key,
                         &reason,
                         unix_now_secs(),
-                        self.cfg.policy.manifest.approvals.default_ttl_secs,
+                        eff_policy.manifest.approvals.default_ttl_secs,
                     ) {
                         Ok(ticket) => {
                             self.log_event(AuditEvent::PolicyDecision {
@@ -1144,26 +2113,43 @@ impl GuardEngine {
             };
         }
 
+        // Auto-open escrow if WorkspaceMode::Escrow is active and no explicit escrow is open yet.
+        let mut active_policy = eff_policy;
+        let mut active_base_dir = eff_base_dir;
+        let mut active_cwd_str = cwd_str;
+        if self.active_escrow.is_none()
+            && active_policy.manifest.filesystem.workspace_mode == WorkspaceMode::Escrow
+        {
+            if let Err(resp) = self.open_escrow(Some("auto".into())) {
+                return resp;
+            }
+            if let Some(ref escrow) = self.active_escrow {
+                let sdir = canonicalize_if_exists(escrow.shadow.shadow_dir().to_path_buf())
+                    .unwrap_or_else(|_| escrow.shadow.shadow_dir().to_path_buf());
+                active_policy = self.remap_policy_into_escrow(&active_policy, &sdir);
+                active_cwd_str = self.remap_path_into_escrow(&active_cwd_str, &sdir);
+                active_base_dir = sdir;
+            }
+        }
+
         self.session_counter = self.session_counter.wrapping_add(1);
-        let exec_cfg = &self.cfg.policy.manifest.execution;
-        let arch_mode = self.cfg.policy.manifest.architecture.mode;
+        let exec_cfg = &active_policy.manifest.execution;
+        let arch_mode = active_policy.manifest.architecture.mode;
 
         let anchor = |raw: &str| -> String {
             let p = Path::new(raw);
             let joined = if p.is_absolute() {
                 p.to_path_buf()
             } else if raw == "." {
-                self.cfg.base_dir.clone()
+                active_base_dir.clone()
             } else {
-                self.cfg.base_dir.join(p)
+                active_base_dir.join(p)
             };
             normalize_host_lexical_path(&joined.to_string_lossy())
                 .unwrap_or_else(|_| joined.to_string_lossy().into_owned())
         };
 
-        let prefix_clean: String = self
-            .cfg
-            .policy
+        let prefix_clean: String = active_policy
             .manifest
             .name
             .chars()
@@ -1205,7 +2191,9 @@ impl GuardEngine {
             }
         };
 
-        let _session_copy = if self.cfg.policy.manifest.filesystem.workspace_mode == WorkspaceMode::SessionCopy {
+        let _session_copy = if self.active_escrow.is_none()
+            && active_policy.manifest.filesystem.workspace_mode == WorkspaceMode::SessionCopy
+        {
             match SessionWorkspaceCopy::create_from(&self.cfg.base_dir) {
                 Ok(sc) => Some(sc),
                 Err(e) => {
@@ -1221,11 +2209,11 @@ impl GuardEngine {
         let effective_cwd = match &_session_copy {
             Some(sc) => normalize_host_lexical_path(&sc.dir.to_string_lossy())
                 .unwrap_or_else(|_| sc.dir.to_string_lossy().into_owned()),
-            None => cwd_str,
+            None => active_cwd_str,
         };
         let rw_paths = match &_session_copy {
             Some(_) => vec![effective_cwd.clone()],
-            None => self.cfg.policy.write_roots.iter().map(|r| anchor(r)).collect(),
+            None => active_policy.write_roots.iter().map(|r| anchor(r)).collect(),
         };
 
         let spawn_cfg = SpawnConfig {
@@ -1235,7 +2223,7 @@ impl GuardEngine {
             env_pairs: self.build_child_env(&env_overrides),
             container_name,
             rw_paths,
-            ro_paths: self.cfg.policy.read_roots.iter().map(|r| anchor(r)).collect(),
+            ro_paths: active_policy.read_roots.iter().map(|r| anchor(r)).collect(),
             isolation: exec_cfg.isolation,
             timeout_ms: exec_cfg.timeout_ms,
             max_memory_bytes: exec_cfg.max_memory_mb.saturating_mul(1024 * 1024),
@@ -1249,7 +2237,7 @@ impl GuardEngine {
             enable_acg: exec_cfg.acg,
             enable_cet: exec_cfg.cet_shadow_stack,
             single_process_mode: exec_cfg.isolation >= IsolationLevel::L1_5,
-            max_output_bytes: self.cfg.policy.manifest.credentials.max_bytes_per_request as usize,
+            max_output_bytes: active_policy.manifest.credentials.max_bytes_per_request as usize,
             ..SpawnConfig::default()
         };
 
@@ -1352,9 +2340,9 @@ impl GuardEngine {
             Ok(id) => id,
             Err(resp) => return resp,
         };
-        let body = match body_b64 {
+        let raw_body = match body_b64 {
             Some(ref b64) => match B64.decode(b64) {
-                Ok(v) => v,
+                Ok(v) => Zeroizing::new(v),
                 Err(e) => {
                     return GuardResponse::Error {
                         code: "invalid_base64".into(),
@@ -1362,19 +2350,154 @@ impl GuardEngine {
                     }
                 }
             },
-            None => Vec::new(),
+            None => Zeroizing::new(Vec::new()),
         };
 
+        if !extract_opaque_handles(url.as_bytes()).is_empty() {
+            let reason = "opaque handles cannot be embedded in HTTP URLs".to_string();
+            self.log_event(AuditEvent::ProvenanceViolation {
+                session_id: self.session_id.clone(),
+                action: net_act.clone(),
+                reason: reason.clone(),
+            });
+            self.record_outcome(action_id, &net_act, "deny", &reason, None);
+            return GuardResponse::denied(reason, None);
+        }
+
+        let now_secs = unix_now_secs();
+        let mut deref_headers: Vec<(String, String)> = Vec::with_capacity(headers.len());
+        let mut deref_body = Zeroizing::new(raw_body.to_vec());
+        let mut extra_scrub_secrets: Vec<(String, SecretBytes)> = Vec::new();
+        let mut deref_handles: Vec<String> = Vec::new();
+        let mut parsed_host: Option<String> = None;
+
+        if let Ok((_, host, _, _)) = parse_canonical_destination(&url) {
+            parsed_host = Some(host.clone());
+            for (k, v) in headers {
+                match self
+                    .opaque_registry
+                    .dereference_for_http_host(v.as_bytes(), &host, now_secs)
+                {
+                    Ok((val_bytes, secrets, handles)) => {
+                        let val_bytes = Zeroizing::new(val_bytes);
+                        let val_str = match String::from_utf8(val_bytes.to_vec()) {
+                            Ok(s) if !s.contains(['\0', '\r', '\n']) => s,
+                            _ => {
+                                let reason =
+                                    "dereferenced opaque header value must be valid UTF-8 without control characters"
+                                        .to_string();
+                                self.log_event(AuditEvent::ProvenanceViolation {
+                                    session_id: self.session_id.clone(),
+                                    action: net_act.clone(),
+                                    reason: reason.clone(),
+                                });
+                                self.record_outcome(action_id, &net_act, "deny", &reason, None);
+                                return GuardResponse::denied(reason, None);
+                            }
+                        };
+                        deref_headers.push((k, val_str));
+                        extra_scrub_secrets.extend(secrets);
+                        for h in handles {
+                            if !deref_handles.contains(&h) {
+                                deref_handles.push(h);
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        self.log_event(AuditEvent::ProvenanceViolation {
+                            session_id: self.session_id.clone(),
+                            action: net_act.clone(),
+                            reason: reason.clone(),
+                        });
+                        self.record_outcome(action_id, &net_act, "deny", &reason, None);
+                        return GuardResponse::denied(reason, None);
+                    }
+                }
+            }
+            match self
+                .opaque_registry
+                .dereference_for_http_host(&raw_body, &host, now_secs)
+            {
+                Ok((body_bytes, secrets, handles)) => {
+                    *deref_body = body_bytes;
+                    extra_scrub_secrets.extend(secrets);
+                    for h in handles {
+                        if !deref_handles.contains(&h) {
+                            deref_handles.push(h);
+                        }
+                    }
+                }
+                Err(reason) => {
+                    self.log_event(AuditEvent::ProvenanceViolation {
+                        session_id: self.session_id.clone(),
+                        action: net_act.clone(),
+                        reason: reason.clone(),
+                    });
+                    self.record_outcome(action_id, &net_act, "deny", &reason, None);
+                    return GuardResponse::denied(reason, None);
+                }
+            }
+        } else {
+            deref_headers = headers;
+        }
+
+        let policy = self.effective_policy();
         let action = ActionRequest::NetworkRequest {
             method,
             url: url.clone(),
             grant_id: grant_id.clone(),
         };
         let mut approval_granted = false;
-        let explained = evaluate_action_explained(&self.cfg.policy, &action, None);
-        match explained.decision {
+        let explained = evaluate_action_explained(&policy, &action, None);
+        let mut decision = explained.decision;
+        if let Decision::Deny { reason } = decision {
+            for (_, mut v) in deref_headers {
+                v.zeroize();
+            }
+            self.record_outcome(action_id, &net_act, "deny", &reason, None);
+            self.log_event(AuditEvent::PolicyDecision {
+                action: format!("net:{url}"),
+                decision: "deny".into(),
+                reason: reason.clone(),
+            });
+            return GuardResponse::denied(
+                reason,
+                explained
+                    .remediation
+                    .or_else(|| Some("Check allowed destinations via 'wardline check-net'.".into())),
+            );
+        }
+
+        if method.is_mutating() && self.is_tainted(&policy) {
+            if policy.manifest.provenance.deny_mutating_when_tainted {
+                for (_, mut v) in deref_headers {
+                    v.zeroize();
+                }
+                let reason =
+                    "mutating HTTP request denied while session provenance is untrusted".to_string();
+                self.log_event(AuditEvent::ProvenanceViolation {
+                    session_id: self.session_id.clone(),
+                    action: net_act.clone(),
+                    reason: reason.clone(),
+                });
+                self.record_outcome(action_id, &net_act, "deny", &reason, None);
+                return GuardResponse::denied(reason, None);
+            } else if policy.manifest.provenance.require_approval_when_tainted
+                && matches!(decision, Decision::Allow)
+            {
+                decision = Decision::RequireApproval {
+                    reason: "session tainted by untrusted provenance; explicit approval required for mutating HTTP request".into(),
+                    scope_key: format!("taint:{net_act}"),
+                };
+            }
+        }
+
+        match decision {
             Decision::Allow => {}
             Decision::Deny { reason } => {
+                for (_, mut v) in deref_headers {
+                    v.zeroize();
+                }
                 self.record_outcome(action_id, &net_act, "deny", &reason, None);
                 self.log_event(AuditEvent::PolicyDecision {
                     action: format!("net:{url}"),
@@ -1390,6 +2513,9 @@ impl GuardEngine {
             }
             Decision::RequireApproval { reason, scope_key } => {
                 let Some(ref store) = self.cfg.approvals else {
+                    for (_, mut v) in deref_headers {
+                        v.zeroize();
+                    }
                     let msg = "network action requires approval without active ApprovalStore".to_string();
                     self.record_outcome(action_id, &net_act, "deny", &msg, None);
                     self.log_event(AuditEvent::PolicyDecision {
@@ -1399,15 +2525,24 @@ impl GuardEngine {
                     });
                     return GuardResponse::denied(msg, None);
                 };
-                let binding = serde_json::to_vec(&(&headers, &body)).unwrap_or_default();
+                let mut binding = Zeroizing::new(
+                    serde_json::to_vec(&(&deref_headers, deref_body.as_slice())).unwrap_or_default(),
+                );
+                if let Some(ref prov) = self.provenance_digest_if_enabled(&policy) {
+                    binding.push(0);
+                    binding.extend_from_slice(prov.as_bytes());
+                }
                 let digest = match compute_bound_action_digest(
                     &action,
-                    &self.cfg.policy.manifest.name,
+                    &policy.manifest.name,
                     &scope_key,
                     &binding,
                 ) {
                     Ok(d) => d,
                     Err(e) => {
+                        for (_, mut v) in deref_headers {
+                            v.zeroize();
+                        }
                         return GuardResponse::Error {
                             code: "digest_error".into(),
                             message: e.to_string(),
@@ -1416,6 +2551,9 @@ impl GuardEngine {
                 };
                 if let Some(tid) = approval_ticket_id {
                     if let Err(e) = store.consume(tid, digest, unix_now_secs()) {
+                        for (_, mut v) in deref_headers {
+                            v.zeroize();
+                        }
                         let msg = format!("approval verification failed: {e}");
                         self.record_outcome(action_id, &net_act, "deny", &msg, None);
                         self.log_event(AuditEvent::PolicyDecision {
@@ -1427,12 +2565,15 @@ impl GuardEngine {
                     }
                     approval_granted = true;
                 } else {
+                    for (_, mut v) in deref_headers {
+                        v.zeroize();
+                    }
                     match store.submit_request(
                         digest,
                         &scope_key,
                         &reason,
                         unix_now_secs(),
-                        self.cfg.policy.manifest.approvals.default_ttl_secs,
+                        policy.manifest.approvals.default_ttl_secs,
                     ) {
                         Ok(ticket) => {
                             self.record_outcome(action_id, &net_act, "require_approval", &reason, None);
@@ -1459,24 +2600,51 @@ impl GuardEngine {
             }
         }
 
-        let egress_req = EgressRequest {
+        let sink_host = parsed_host.as_deref().unwrap_or(url.as_str());
+        for h in deref_handles {
+            self.log_event(AuditEvent::OpaqueHandleDereferenced {
+                session_id: self.session_id.clone(),
+                handle_id: h,
+                sink: format!("http:{sink_host}"),
+            });
+        }
+
+        let mut egress_req = EgressRequest {
             method,
             url: url.clone(),
-            headers,
-            body,
+            headers: deref_headers,
+            body: std::mem::take(&mut *deref_body),
             grant_id: grant_id.clone(),
             timeout_ms: timeout_ms
-                .unwrap_or(u64::from(self.cfg.policy.manifest.execution.timeout_ms)),
+                .unwrap_or(u64::from(policy.manifest.execution.timeout_ms)),
         };
 
-        match execute_egress_request_with_budgets(
-            &self.cfg.policy,
+        let egress_res = execute_egress_request_full(
+            &policy,
             self.cfg.vault.as_ref(),
             self.cfg.budgets.as_ref(),
             &egress_req,
             approval_granted,
-        ) {
+            extra_scrub_secrets,
+        );
+        egress_req.body.zeroize();
+        for (_, mut v) in egress_req.headers {
+            v.zeroize();
+        }
+
+        match egress_res {
             Ok(resp) => {
+                if policy.manifest.provenance.enabled
+                    && policy.manifest.provenance.taint_external_http
+                    && !policy.is_trusted_http_source(&url)
+                {
+                    let src_host = parsed_host.as_deref().unwrap_or(url.as_str());
+                    self.ratchet_provenance(
+                        Some(IntegrityLevel::Untrusted),
+                        None,
+                        format!("http:{src_host}"),
+                    );
+                }
                 if let Some(ref gid) = grant_id {
                     self.log_event(AuditEvent::VaultAccess {
                         grant_id: gid.clone(),
@@ -1540,6 +2708,9 @@ mod tests {
         let read_req = GuardRequest::BrokerFileRead {
             path: "README.md".into(),
             max_bytes: None,
+            as_opaque_handle: false,
+            allowed_hosts: Vec::new(),
+            allow_fs_write: None,
             cert_chain: None,
         };
         assert!(cert_scope_allows(&fs_scopes, &read_req, &base, ".").is_ok());

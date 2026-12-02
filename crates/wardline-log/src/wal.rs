@@ -13,7 +13,7 @@ use crate::LogError;
 
 pub const WAL_MAGIC: [u8; 4] = *b"WLG1";
 const WAL_MAGIC_BYTES: &[u8; 4] = b"WLG1";
-const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 const HASH_DOMAIN: &[u8] = b"wardline.wlog.v1\0";
 const SEAL_DOMAIN: &[u8] = b"wardline.seal.v1\0";
 const ARGV_DIGEST_DOMAIN: &[u8] = b"wardline.argv.v2\0";
@@ -86,6 +86,50 @@ pub enum AuditEvent {
     PanicFreeze {
         reason: String,
     },
+    ProvenanceRatcheted {
+        session_id: String,
+        integrity: String,
+        confidentiality: String,
+        source: String,
+        provenance_digest_hex: String,
+    },
+    ProvenanceViolation {
+        session_id: String,
+        action: String,
+        reason: String,
+    },
+    OpaqueHandleMinted {
+        session_id: String,
+        handle_id: String,
+        confidentiality: String,
+        byte_len: u64,
+    },
+    OpaqueHandleDereferenced {
+        session_id: String,
+        handle_id: String,
+        sink: String,
+    },
+    EscrowStarted {
+        session_id: String,
+        tx_id: String,
+        strategy: String,
+    },
+    EscrowCommitted {
+        session_id: String,
+        tx_id: String,
+        files_changed: u64,
+        diff_digest_hex: String,
+    },
+    EscrowRolledBack {
+        session_id: String,
+        tx_id: String,
+        reason: String,
+    },
+    SessionPhaseChanged {
+        session_id: String,
+        from_phase: String,
+        to_phase: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,7 +155,7 @@ pub struct LogVerifyReport {
     pub valid: bool,
 }
 
-fn compute_record_hash(
+pub(crate) fn compute_record_hash(
     seq: u64,
     prev_hash: &[u8; 32],
     timestamp_unix_ms: u64,

@@ -6,6 +6,7 @@ pub mod lolbin;
 pub mod path;
 pub mod pe;
 pub mod platform;
+pub mod provenance;
 
 pub use binary::{
     inspect_binary_bytes, inspect_binary_file, validate_binary_policy, BinaryArch, BinaryFormat,
@@ -24,6 +25,10 @@ pub use pe::{
 };
 pub use platform::{
     detect_host_platform_profile, DeviceClass, HostPlatformProfile, SiliconFamily, TargetOs,
+};
+pub use provenance::{
+    extract_opaque_handles, is_valid_opaque_handle, ConfidentialityLevel, IntegrityLevel,
+    ProvenanceLabel, MAX_PROVENANCE_SOURCES, OPAQUE_HANDLE_PREFIX,
 };
 
 use serde::{Deserialize, Serialize};
