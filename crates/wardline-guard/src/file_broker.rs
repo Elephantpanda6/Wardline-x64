@@ -172,6 +172,17 @@ pub(crate) fn check_denied_prefixes(
                     )));
                 }
             }
+            if let Ok(final_base) = os_broker::resolve_existing_final_path(base_dir) {
+                if let Ok(anchored_final) = normalize_host_lexical_path(
+                    &Path::new(&final_base).join(raw_entry).to_string_lossy(),
+                ) {
+                    if is_host_prefix_match(candidate, &anchored_final) {
+                        return Err(BrokerError::Denied(format!(
+                            "path hits {label} '{raw_entry}'"
+                        )));
+                    }
+                }
+            }
             if let Ok(canon_base) = canonicalize_existing_path_no_follow(base_dir) {
                 if let Ok(anchored_canon) =
                     normalize_host_lexical_path(&canon_base.join(raw_entry).to_string_lossy())
@@ -182,6 +193,12 @@ pub(crate) fn check_denied_prefixes(
                         )));
                     }
                 }
+            }
+        } else if let Ok(final_entry) = os_broker::resolve_existing_final_path(Path::new(raw_entry)) {
+            if is_host_prefix_match(candidate, &final_entry) {
+                return Err(BrokerError::Denied(format!(
+                    "path hits {label} '{raw_entry}'"
+                )));
             }
         }
         Ok(())
@@ -415,6 +432,14 @@ pub fn broker_write_with_provenance(
                         normalize_host_lexical_path(&base_dir.join(p).to_string_lossy())
                             .map(|a| is_host_prefix_match(&canonical_target, &a))
                             .unwrap_or(false);
+                    let matches_final_base = os_broker::resolve_existing_final_path(base_dir)
+                        .ok()
+                        .and_then(|fb| {
+                            normalize_host_lexical_path(&Path::new(&fb).join(p).to_string_lossy())
+                                .ok()
+                        })
+                        .map(|a| is_host_prefix_match(&canonical_target, &a))
+                        .unwrap_or(false);
                     let matches_canon_base = canonicalize_existing_path_no_follow(base_dir)
                         .ok()
                         .and_then(|cb| {
@@ -422,7 +447,7 @@ pub fn broker_write_with_provenance(
                         })
                         .map(|a| is_host_prefix_match(&canonical_target, &a))
                         .unwrap_or(false);
-                    matches_direct || matches_rel || matches_canon_base
+                    matches_direct || matches_rel || matches_final_base || matches_canon_base
                 }))
     }) {
         Decision::RequireApproval {
