@@ -11,7 +11,7 @@ use wardline_core::capability::{host_matches_pattern, parse_canonical_destinatio
 use wardline_core::{ActionRequest, Decision, NetMethod};
 use wardline_policy::{evaluate_action, CompiledPolicy};
 use wardline_vault::{SecretBytes, StreamingScrubber, VaultStore};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::budgets::BudgetStore;
 use crate::ssrf::resolve_and_pin_addresses;
@@ -95,8 +95,8 @@ fn is_valid_http_header_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, EgressError> {
-    let mut out = Vec::with_capacity(raw.len());
+fn decode_chunked_body(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, EgressError> {
+    let mut out = Zeroizing::new(Vec::with_capacity(raw.len()));
     let mut pos = 0usize;
     loop {
         let rest = &raw[pos..];
@@ -135,6 +135,65 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, EgressError> {
     Ok(out)
 }
 
+fn validate_response_encoding_headers(headers: &[httparse::Header<'_>]) -> Result<bool, EgressError> {
+    let mut has_content_length = false;
+    let mut has_transfer_encoding = false;
+    let mut chunked_count = 0usize;
+
+    for h in headers {
+        if h.name.eq_ignore_ascii_case("content-length") {
+            has_content_length = true;
+        } else if h.name.eq_ignore_ascii_case("content-encoding") {
+            let val = std::str::from_utf8(h.value).map_err(|_| {
+                EgressError::Transport(
+                    "compressed upstream Content-Encoding rejected by zero-trust scrubber".into(),
+                )
+            })?;
+            for token in val.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                if !token.eq_ignore_ascii_case("identity") {
+                    return Err(EgressError::Transport(
+                        "compressed upstream Content-Encoding rejected by zero-trust scrubber"
+                            .into(),
+                    ));
+                }
+            }
+        } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            has_transfer_encoding = true;
+            let val = std::str::from_utf8(h.value).map_err(|_| {
+                EgressError::Transport("non-UTF8 Transfer-Encoding header rejected".into())
+            })?;
+            let tokens: Vec<&str> = val.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+            if tokens.is_empty() {
+                return Err(EgressError::Transport(
+                    "empty Transfer-Encoding header rejected".into(),
+                ));
+            }
+            for token in tokens {
+                if token.eq_ignore_ascii_case("chunked") {
+                    chunked_count += 1;
+                } else if !token.eq_ignore_ascii_case("identity") {
+                    return Err(EgressError::Transport(format!(
+                        "unsupported or stacked Transfer-Encoding '{token}' rejected"
+                    )));
+                }
+            }
+        }
+    }
+
+    if has_transfer_encoding && has_content_length {
+        return Err(EgressError::Transport(
+            "conflicting Transfer-Encoding and Content-Length headers rejected".into(),
+        ));
+    }
+    if chunked_count > 1 {
+        return Err(EgressError::Transport(
+            "duplicate chunked Transfer-Encoding rejected".into(),
+        ));
+    }
+
+    Ok(chunked_count == 1)
+}
+
 pub fn execute_egress_request(
     policy: &CompiledPolicy,
     vault: Option<&VaultStore>,
@@ -150,6 +209,17 @@ pub fn execute_egress_request_with_budgets(
     budgets: Option<&BudgetStore>,
     req: &EgressRequest,
     approval_bypass_granted: bool,
+) -> Result<EgressResponse, EgressError> {
+    execute_egress_request_full(policy, vault, budgets, req, approval_bypass_granted, Vec::new())
+}
+
+pub fn execute_egress_request_full(
+    policy: &CompiledPolicy,
+    vault: Option<&VaultStore>,
+    budgets: Option<&BudgetStore>,
+    req: &EgressRequest,
+    approval_bypass_granted: bool,
+    extra_scrub_secrets: Vec<(String, SecretBytes)>,
 ) -> Result<EgressResponse, EgressError> {
     let action = ActionRequest::NetworkRequest {
         method: req.method,
@@ -222,6 +292,7 @@ pub fn execute_egress_request_with_budgets(
             "credential grant requested without an initialized vault".into(),
         ));
     }
+    scrub_pairs.extend(extra_scrub_secrets);
 
     let addrs = resolve_and_pin_addresses(&host, port, &policy.manifest.network)?;
 
@@ -249,7 +320,7 @@ pub fn execute_egress_request_with_budgets(
         return Err(EgressError::PolicyDenied("invalid RFC 9110 method token".into()));
     }
 
-    let mut wire = Vec::with_capacity(512 + req.body.len());
+    let mut wire = Zeroizing::new(Vec::with_capacity(512 + req.body.len()));
     wire.extend_from_slice(format!("{method_str} {request_target} HTTP/1.1\r\n").as_bytes());
     let host_header = if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
         host.clone()
@@ -257,7 +328,9 @@ pub fn execute_egress_request_with_budgets(
         format!("{host}:{port}")
     };
     wire.extend_from_slice(format!("Host: {host_header}\r\n").as_bytes());
-    wire.extend_from_slice(b"User-Agent: Wardline/0.1\r\nConnection: close\r\n");
+    wire.extend_from_slice(
+        b"User-Agent: Wardline/0.1\r\nConnection: close\r\nAccept-Encoding: identity\r\n",
+    );
     for (k, v) in &req.headers {
         let k_trim = k.trim();
         if !is_valid_http_header_name(k) || !is_valid_http_header_name(k_trim) || v.contains(['\0', '\r', '\n']) {
@@ -265,6 +338,7 @@ pub fn execute_egress_request_with_budgets(
         }
         if k_trim.eq_ignore_ascii_case("host")
             || k_trim.eq_ignore_ascii_case("connection")
+            || k_trim.eq_ignore_ascii_case("accept-encoding")
             || k_trim.eq_ignore_ascii_case("content-length")
             || k_trim.eq_ignore_ascii_case("transfer-encoding")
             || k_trim.eq_ignore_ascii_case("te")
@@ -297,12 +371,12 @@ pub fn execute_egress_request_with_budgets(
     let _ = stream.flush();
 
     let max_bytes = policy.manifest.credentials.max_bytes_per_request.max(4096);
-    let mut raw_resp = Vec::new();
-    let mut chunk = [0u8; 8192];
+    let mut raw_resp = Zeroizing::new(Vec::new());
+    let mut chunk = Zeroizing::new([0u8; 8192]);
     let mut total_read: u64 = 0;
     loop {
         let n = stream
-            .read(&mut chunk)
+            .read(&mut chunk[..])
             .map_err(|e| EgressError::Transport(e.to_string()))?;
         if n == 0 {
             break;
@@ -313,6 +387,7 @@ pub fn execute_egress_request_with_budgets(
         }
         raw_resp.extend_from_slice(&chunk[..n]);
     }
+    chunk.zeroize();
     if let Some(b_store) = budgets {
         let max_b = alias_cfg.and_then(|a| a.max_bytes_total);
         b_store.record_received_bytes(&budget_key, total_read, max_b)?;
@@ -330,13 +405,7 @@ pub fn execute_egress_request_with_budgets(
         }
     };
     let status_code = parsed_resp.code.unwrap_or(502);
-
-    let is_chunked = parsed_resp.headers.iter().any(|h| {
-        h.name.eq_ignore_ascii_case("transfer-encoding")
-            && std::str::from_utf8(h.value)
-                .map(|v| v.to_ascii_lowercase().contains("chunked"))
-                .unwrap_or(false)
-    });
+    let is_chunked = validate_response_encoding_headers(parsed_resp.headers)?;
 
     let mut scrubber = StreamingScrubber::from_secret_bytes(scrub_pairs);
     let mut clean_headers = Vec::new();
@@ -344,31 +413,43 @@ pub fn execute_egress_request_with_budgets(
         let mut scrubbed_name_bytes = scrubber.push_chunk(h.name.as_bytes());
         scrubbed_name_bytes.extend_from_slice(&scrubber.finish());
         let scrubbed_name = String::from_utf8_lossy(&scrubbed_name_bytes).into_owned();
-        let scrubbed_val = String::from_utf8_lossy(&scrubber.push_chunk(h.value)).into_owned();
-        let tail = String::from_utf8_lossy(&scrubber.finish()).into_owned();
-        clean_headers.push((scrubbed_name, format!("{scrubbed_val}{tail}")));
+        scrubbed_name_bytes.zeroize();
+        let mut scrubbed_val_bytes = scrubber.push_chunk(h.value);
+        scrubbed_val_bytes.extend_from_slice(&scrubber.finish());
+        let scrubbed_val = String::from_utf8_lossy(&scrubbed_val_bytes).into_owned();
+        scrubbed_val_bytes.zeroize();
+        clean_headers.push((scrubbed_name, scrubbed_val));
     }
 
     let body_raw = &raw_resp[body_offset..];
     let expect_body = req.method != NetMethod::Head && !matches!(status_code, 100..=199 | 204 | 304);
-    let decoded_body;
+    let decoded_body: Zeroizing<Vec<u8>>;
     let body_slice: &[u8] = if is_chunked && expect_body && !body_raw.is_empty() {
         decoded_body = decode_chunked_body(body_raw)?;
-        &decoded_body
+        decoded_body.as_slice()
     } else {
         body_raw
     };
-    let mut scrubbed_body = Vec::with_capacity(body_slice.len());
+    let body_len = body_slice.len() as u64;
+    let mut scrubbed_body = Zeroizing::new(Vec::with_capacity(body_slice.len()));
     for slice in body_slice.chunks(4096) {
-        scrubbed_body.extend_from_slice(&scrubber.push_chunk(slice));
+        let mut out_chunk = scrubber.push_chunk(slice);
+        scrubbed_body.extend_from_slice(&out_chunk);
+        out_chunk.zeroize();
     }
-    scrubbed_body.extend_from_slice(&scrubber.finish());
+    let mut tail_chunk = scrubber.finish();
+    scrubbed_body.extend_from_slice(&tail_chunk);
+    tail_chunk.zeroize();
+
+    let body_utf8_lossy = String::from_utf8_lossy(&scrubbed_body).into_owned();
+    scrubbed_body.zeroize();
+    raw_resp.zeroize();
 
     Ok(EgressResponse {
         status_code,
         headers: clean_headers,
-        body_utf8_lossy: String::from_utf8_lossy(&scrubbed_body).into_owned(),
-        bytes_received: body_slice.len() as u64,
+        body_utf8_lossy,
+        bytes_received: body_len,
     })
 }
 
@@ -464,7 +545,7 @@ allowed_destinations = ["http://169.254.169.254/**"]
     fn decodes_chunked_body_and_scrubs_secret_split_across_chunks() {
         let chunked = b"a\r\ntoken=ghp_\r\n9\r\nSecret123\r\n0\r\n\r\n";
         let decoded = decode_chunked_body(chunked).unwrap();
-        assert_eq!(decoded, b"token=ghp_Secret123");
+        assert_eq!(decoded.as_slice(), b"token=ghp_Secret123");
 
         let mut scrubber = StreamingScrubber::new(vec![(
             "gh_token".to_string(),
@@ -475,5 +556,118 @@ allowed_destinations = ["http://169.254.169.254/**"]
         let txt = String::from_utf8_lossy(&out);
         assert!(!txt.contains("ghp_Secret123"));
         assert!(txt.contains("WARDLINE_REDACTED:gh_token"));
+    }
+
+    fn parse_and_validate(raw: &[u8]) -> Result<bool, EgressError> {
+        let mut hdr_buf = [httparse::EMPTY_HEADER; 64];
+        let mut parsed = httparse::Response::new(&mut hdr_buf);
+        match parsed.parse(raw).unwrap() {
+            httparse::Status::Complete(_) => validate_response_encoding_headers(parsed.headers),
+            httparse::Status::Partial => panic!("incomplete test HTTP response"),
+        }
+    }
+
+    #[test]
+    fn rejects_compressed_duplicate_stacked_and_smuggled_encodings() {
+        // 1. Compressed Content-Encoding
+        let gzip = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\ntest";
+        assert!(matches!(
+            parse_and_validate(gzip),
+            Err(EgressError::Transport(ref m)) if m.contains("compressed upstream Content-Encoding")
+        ));
+
+        // 2. Duplicate Content-Encoding: identity followed by gzip
+        let dup_ce = b"HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\ntest";
+        assert!(matches!(
+            parse_and_validate(dup_ce),
+            Err(EgressError::Transport(ref m)) if m.contains("compressed upstream Content-Encoding")
+        ));
+
+        // 3. Stacked Transfer-Encoding: gzip, chunked
+        let stacked_te = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
+        assert!(matches!(
+            parse_and_validate(stacked_te),
+            Err(EgressError::Transport(ref m)) if m.contains("Transfer-Encoding")
+        ));
+
+        // 4. Dual Content-Length + Transfer-Encoding
+        let dual_cl_te = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n";
+        assert!(matches!(
+            parse_and_validate(dual_cl_te),
+            Err(EgressError::Transport(ref m)) if m.contains("conflicting Transfer-Encoding and Content-Length")
+        ));
+
+        // 5. Clean identity / chunked pass cleanly
+        let clean_id = b"HTTP/1.1 200 OK\r\nContent-Encoding: IDENTITY\r\nContent-Length: 2\r\n\r\nok";
+        assert!(!parse_and_validate(clean_id).unwrap());
+
+        let clean_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+        assert!(parse_and_validate(clean_chunked).unwrap());
+    }
+
+    #[test]
+    fn enforces_accept_encoding_identity_and_extra_scrub_secrets_on_wire() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let n = conn.read(&mut req_buf).unwrap();
+            let req_text = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+            assert!(
+                req_text.contains("Accept-Encoding: identity\r\n"),
+                "wire request missing identity Accept-Encoding: {req_text}"
+            );
+            assert!(
+                !req_text.to_ascii_lowercase().contains("accept-encoding: gzip"),
+                "caller gzip Accept-Encoding leaked to wire: {req_text}"
+            );
+            conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 23\r\n\r\necho=opaque_secret_999!",
+            )
+            .unwrap();
+        });
+
+        let policy = CompiledPolicy::from_toml_str(&format!(
+            r#"
+version = 1
+name = "loopback-scrub"
+[execution]
+isolation = "L1"
+[network]
+egress_mode = "proxy_only"
+allow_private_ips = true
+allowed_destinations = ["http://127.0.0.1:{}/**"]
+"#,
+            addr.port()
+        ))
+        .unwrap();
+
+        let req = EgressRequest {
+            method: NetMethod::Get,
+            url: format!("http://127.0.0.1:{}/echo", addr.port()),
+            headers: vec![("Accept-Encoding".into(), "gzip, br".into())],
+            body: vec![],
+            grant_id: None,
+            timeout_ms: 2000,
+        };
+        let resp = execute_egress_request_full(
+            &policy,
+            None,
+            None,
+            &req,
+            false,
+            vec![(
+                "wl://cap/0123".into(),
+                SecretBytes::new(b"opaque_secret_999!".to_vec()),
+            )],
+        )
+        .unwrap();
+        srv.join().unwrap();
+        assert!(!resp.body_utf8_lossy.contains("opaque_secret_999!"));
+        assert!(resp.body_utf8_lossy.contains("WARDLINE_REDACTED"));
     }
 }

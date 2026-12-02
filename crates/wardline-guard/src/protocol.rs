@@ -5,8 +5,14 @@ use std::io::{Read, Write};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use uuid::Uuid;
 use wardline_cert::WardCertChain;
-use wardline_core::NetMethod;
+use wardline_core::{NetMethod, ProvenanceLabel};
+use wardline_platform::cow::{CommitReport, CowStrategy, WorkspaceDiff};
+use wardline_policy::SessionPhase;
 use wardline_sandbox::{EngineStatus, HostCapabilitiesRaw};
+
+fn default_true() -> bool {
+    true
+}
 
 #[cfg(windows)]
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\wardline_guard";
@@ -53,6 +59,12 @@ pub enum GuardRequest {
         #[serde(default)]
         max_bytes: Option<usize>,
         #[serde(default)]
+        as_opaque_handle: bool,
+        #[serde(default)]
+        allowed_hosts: Vec<String>,
+        #[serde(default)]
+        allow_fs_write: Option<bool>,
+        #[serde(default)]
         cert_chain: Option<WardCertChain>,
     },
     BrokerFileWrite {
@@ -65,6 +77,38 @@ pub enum GuardRequest {
         #[serde(default)]
         approval_ticket_id: Option<Uuid>,
     },
+    ProvenanceStatus,
+    SessionAdvancePhase {
+        target_phase: SessionPhase,
+    },
+    OpaqueMint {
+        content_b64: String,
+        #[serde(default)]
+        allowed_hosts: Vec<String>,
+        #[serde(default = "default_true")]
+        allow_fs_write: bool,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+        #[serde(default)]
+        cert_chain: Option<WardCertChain>,
+    },
+    OpaqueInspect {
+        handle: String,
+    },
+    EscrowBegin {
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        cert_chain: Option<WardCertChain>,
+    },
+    EscrowStatus,
+    EscrowCommit {
+        #[serde(default)]
+        approval_ticket_id: Option<Uuid>,
+        #[serde(default)]
+        cert_chain: Option<WardCertChain>,
+    },
+    EscrowRollback,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +192,10 @@ pub struct FileReadPayload {
     pub content_b64: String,
     pub bytes_read: usize,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opaque_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_digest_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +203,75 @@ pub struct FileWritePayload {
     pub canonical_path: String,
     pub bytes_written: usize,
     pub append: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvenanceStatusPayload {
+    pub label: ProvenanceLabel,
+    pub provenance_digest_hex: String,
+    pub active_handles: usize,
+    pub session_phase: SessionPhase,
+    pub escrow_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionAdvancePhasePayload {
+    pub previous_phase: SessionPhase,
+    pub current_phase: SessionPhase,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpaqueMintPayload {
+    pub handle: String,
+    pub byte_len: usize,
+    pub label: ProvenanceLabel,
+    pub allowed_hosts: Vec<String>,
+    pub allow_fs_write: bool,
+    pub expires_at_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpaqueInspectPayload {
+    pub handle: String,
+    pub byte_len: usize,
+    pub label: ProvenanceLabel,
+    pub allowed_hosts: Vec<String>,
+    pub allow_fs_write: bool,
+    pub expires_at_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EscrowBeginPayload {
+    pub tx_id: String,
+    pub strategy: CowStrategy,
+    pub shadow_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EscrowStatusPayload {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<CowStrategy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<WorkspaceDiff>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EscrowCommitPayload {
+    pub tx_id: String,
+    pub report: CommitReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EscrowRollbackPayload {
+    pub tx_id: String,
+    pub rolled_back: bool,
 }
 
 pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {

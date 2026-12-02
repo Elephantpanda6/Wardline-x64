@@ -11,7 +11,7 @@ use wardline_core::{ActionRequest, Decision, TargetArch, TargetOs};
 
 use crate::argv_shield::{bin_matches, inspect_argv, request_target_is_clean, unwrap_command};
 use crate::explain::PolicyExplanation;
-use crate::manifest::{CompiledPolicy, DestinationRule, EgressMode};
+use crate::manifest::{CompiledPolicy, EgressMode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecContext {
@@ -412,23 +412,6 @@ fn eval_process_exec_explained(
     }
 }
 
-fn destination_matches(rule: &DestinationRule, scheme: &str, host: &str, port: u16, path: &str) -> bool {
-    if rule.scheme != scheme || rule.port != port {
-        return false;
-    }
-    if !host_matches_pattern(host, &rule.host_pattern) {
-        return false;
-    }
-    if rule.allow_subpaths {
-        if rule.path_prefix == "/" {
-            return true;
-        }
-        path == rule.path_prefix || path.starts_with(&format!("{}/", rule.path_prefix))
-    } else {
-        path == rule.path_prefix
-    }
-}
-
 fn eval_network_explained(
     policy: &CompiledPolicy,
     method: wardline_core::NetMethod,
@@ -544,7 +527,7 @@ fn eval_network_explained(
     let matched = policy
         .destination_rules
         .iter()
-        .any(|r| destination_matches(r, &scheme, &host, port, &path));
+        .any(|r| r.matches(&scheme, &host, port, &path));
     if !matched {
         return PolicyExplanation {
             decision: Decision::Deny {
@@ -867,5 +850,118 @@ bind_grant = "gh_ro"
             ),
             Decision::Allow
         );
+    }
+
+    #[test]
+    fn escrow_provenance_defaults_and_session_phase_compilation() {
+        use crate::{ProvenancePolicyConfig, SessionPhase, WorkspaceMode};
+
+        let toml_src = r#"
+version = 1
+name = "pe-och-phase"
+
+[operator_forbid]
+binaries = ["curl"]
+hosts = ["evil.example"]
+
+[execution]
+isolation = "L1"
+deny_scripts = false
+allow_binaries = ["cargo"]
+
+[filesystem]
+workspace_mode = "escrow"
+
+[network]
+egress_mode = "proxy_only"
+allowed_destinations = ["https://api.github.com/**"]
+
+[[network.destinations]]
+alias = "trusted_api"
+host = "trusted.example"
+trusted_source = true
+allow_confidential_egress = true
+
+[session.setup]
+egress_mode = "proxy_only"
+allowed_destinations = ["https://registry.npmjs.org/**", "https://evil.example/**"]
+allow_binaries = ["npm", "curl"]
+
+[session.run]
+egress_mode = "blocked"
+allowed_destinations = ["https://api.github.com/**"]
+allow_binaries = ["cargo"]
+"#;
+        let compiled = CompiledPolicy::from_toml_str(toml_src).unwrap();
+        assert_eq!(compiled.manifest.filesystem.workspace_mode, WorkspaceMode::Escrow);
+        assert_eq!(compiled.manifest.provenance, ProvenancePolicyConfig::default());
+        let alias = compiled.resolve_destination_alias("trusted_api").unwrap();
+        assert!(alias.trusted_source);
+        assert!(alias.allow_confidential_egress);
+
+        // Setup phase recompiles destination_rules and allow_binaries, while preserving operator_forbid.
+        let setup = compiled.with_session_phase(SessionPhase::Setup);
+        assert_eq!(
+            evaluate_action(
+                &setup,
+                &ActionRequest::NetworkRequest {
+                    method: NetMethod::Get,
+                    url: "https://registry.npmjs.org/pkg".into(),
+                    grant_id: None,
+                },
+                None,
+            ),
+            Decision::Allow
+        );
+        // operator_forbid.hosts & binaries are NEVER relaxed in Setup!
+        assert!(matches!(
+            evaluate_action(
+                &setup,
+                &ActionRequest::NetworkRequest {
+                    method: NetMethod::Get,
+                    url: "https://evil.example/loot".into(),
+                    grant_id: None,
+                },
+                None,
+            ),
+            Decision::Deny { .. }
+        ));
+        assert!(matches!(
+            evaluate_action(
+                &setup,
+                &ActionRequest::ProcessExec {
+                    executable: "curl".into(),
+                    args: vec![],
+                },
+                None,
+            ),
+            Decision::Deny { .. }
+        ));
+
+        // Run phase blocks egress and removes npm from allow_binaries.
+        let run = compiled.with_session_phase(SessionPhase::Run);
+        assert!(matches!(
+            evaluate_action(
+                &run,
+                &ActionRequest::NetworkRequest {
+                    method: NetMethod::Get,
+                    url: "https://registry.npmjs.org/pkg".into(),
+                    grant_id: None,
+                },
+                None,
+            ),
+            Decision::Deny { .. }
+        ));
+        assert!(matches!(
+            evaluate_action(
+                &run,
+                &ActionRequest::ProcessExec {
+                    executable: "npm".into(),
+                    args: vec![],
+                },
+                None,
+            ),
+            Decision::Deny { .. }
+        ));
     }
 }

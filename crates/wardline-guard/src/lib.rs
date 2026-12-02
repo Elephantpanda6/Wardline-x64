@@ -2,6 +2,7 @@
 
 pub mod daemon;
 pub mod file_broker;
+pub mod pe_och;
 pub mod pipe_server;
 pub mod protocol;
 

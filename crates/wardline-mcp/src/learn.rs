@@ -80,7 +80,16 @@ impl LearnRecorder {
             GuardRequest::BrokerFileRead { path, .. } => self.record_read_path(path),
             GuardRequest::BrokerFileWrite { path, .. } => self.record_write_path(path),
             GuardRequest::HttpFetch { url, .. } => self.record_url(url),
-            GuardRequest::Health | GuardRequest::CapabilityLearn => {}
+            GuardRequest::Health
+            | GuardRequest::CapabilityLearn
+            | GuardRequest::ProvenanceStatus
+            | GuardRequest::SessionAdvancePhase { .. }
+            | GuardRequest::OpaqueMint { .. }
+            | GuardRequest::OpaqueInspect { .. }
+            | GuardRequest::EscrowBegin { .. }
+            | GuardRequest::EscrowStatus
+            | GuardRequest::EscrowCommit { .. }
+            | GuardRequest::EscrowRollback => {}
         }
     }
 

@@ -31,8 +31,8 @@ use wardline_guard::{
 };
 use wardline_log::{
     compute_stats, create_signed_checkpoint, export_events, query_events, read_log_frames,
-    trigger_panic_freeze, write_checkpoint_file, AuditEvent, EventFilter, ExportFormat, MerkleTree,
-    WalWriter,
+    tail_audit_log, trigger_panic_freeze, write_checkpoint_file, AuditEvent, EventFilter,
+    ExportFormat, MerkleTree, TailOptions, WalWriter,
 };
 use wardline_mcp::learn::LearnRecorder;
 use wardline_mcp::registry::{check_server_entry, McpRegistry, McpServerEntry};
@@ -261,8 +261,51 @@ enum Commands {
         #[arg(long)]
         learn_out: Option<PathBuf>,
     },
+    /// Manage transactional Copy-on-Write shadow-escrow workspaces on a running Guard daemon.
+    #[command(subcommand)]
+    Escrow(EscrowCmd),
     /// Run a self-contained offline cross-pillar security and hardware capability demonstration.
     Demo {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum EscrowCmd {
+    /// Open a new Copy-on-Write shadow-escrow workspace transaction.
+    Begin {
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect the active escrow transaction and deterministic workspace diff.
+    Status {
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Policy-check, approval-gate, and atomically commit the active shadow escrow into base_dir.
+    Commit {
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
+        #[arg(long, alias = "approval-ticket")]
+        ticket: Option<Uuid>,
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Discard the active shadow escrow transaction without modifying host workspace files.
+    Rollback {
+        #[arg(long, default_value = DEFAULT_PIPE_NAME)]
+        pipe: String,
         #[arg(long)]
         json: bool,
     },
@@ -309,6 +352,8 @@ enum PolicyCmd {
         grant: Option<String>,
         url: String,
     },
+    /// Emit the complete JSON Schema for wardline.v1.toml manifests.
+    Schema,
 }
 
 #[derive(Subcommand)]
@@ -588,6 +633,33 @@ enum AuditCmd {
         index: usize,
         #[arg(long)]
         json: bool,
+    },
+    /// Stream and verify a WLG1 audit log incrementally in real time.
+    Tail {
+        #[arg(long, default_value = ".wardline/audit.wlog")]
+        log: PathBuf,
+        #[arg(long, short = 'n', default_value_t = 20)]
+        lines: usize,
+        #[arg(long, short = 'f', default_value_t = false)]
+        follow: bool,
+        #[arg(long)]
+        max_polls: Option<usize>,
+        #[arg(long, default_value_t = 250)]
+        interval_ms: u64,
+        #[arg(long)]
+        since_ms: Option<u64>,
+        #[arg(long)]
+        until_ms: Option<u64>,
+        #[arg(long)]
+        session: Vec<String>,
+        #[arg(long)]
+        action: Vec<String>,
+        #[arg(long)]
+        decision: Vec<String>,
+        #[arg(long, default_value_t = false)]
+        raw: bool,
+        #[arg(long, default_value_t = false)]
+        no_color: bool,
     },
 }
 
@@ -1003,8 +1075,182 @@ fn handle_policy(cmd: PolicyCmd) -> Result<()> {
             let decision = evaluate_action(&compiled, &action, None);
             println!("{}", serde_json::to_string_pretty(&decision)?);
         }
+        PolicyCmd::Schema => {
+            println!("{}", serde_json::to_string_pretty(&policy_manifest_json_schema())?);
+        }
     }
     Ok(())
+}
+
+fn policy_manifest_json_schema() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://wardline.dev/schemas/wardline.v1.schema.json",
+        "title": "Wardline Policy Manifest v1 (wardline.v1.toml)",
+        "type": "object",
+        "required": ["version", "name", "execution"],
+        "additionalProperties": false,
+        "properties": {
+            "version": { "type": "integer", "const": 1 },
+            "name": { "type": "string", "minLength": 1 },
+            "architecture": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["strict_native", "allow_arm64ec", "allow_prism_x64"],
+                        "default": "strict_native"
+                    }
+                }
+            },
+            "execution": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "isolation": { "type": "string", "enum": ["unisolated", "L0", "L1", "L1.5", "L2"], "default": "L1" },
+                    "working_dir": { "type": "string", "default": "." },
+                    "inherit_env": { "type": "boolean", "default": false },
+                    "allowed_env": { "type": "array", "items": { "type": "string" } },
+                    "deny_scripts": { "type": "boolean", "default": true },
+                    "deny_lolbins": { "type": "boolean", "default": true },
+                    "allow_binaries": { "type": "array", "items": { "type": "string" } },
+                    "allow_inline_shell": { "type": "boolean", "default": false },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "default": 30000 },
+                    "max_memory_mb": { "type": "integer", "minimum": 1, "default": 512 },
+                    "max_processes": { "type": "integer", "minimum": 1, "default": 16 },
+                    "cpu_rate_percent": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 },
+                    "acg": { "type": "boolean", "default": true },
+                    "cet_shadow_stack": { "type": "boolean", "default": true }
+                }
+            },
+            "filesystem": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "workspace_read": { "type": "array", "items": { "type": "string" } },
+                    "workspace_write": { "type": "array", "items": { "type": "string" } },
+                    "denied_prefixes": { "type": "array", "items": { "type": "string" } },
+                    "workspace_mode": {
+                        "type": "string",
+                        "enum": ["in_place", "session-copy", "session_copy", "escrow"],
+                        "default": "in_place"
+                    }
+                }
+            },
+            "network": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "egress_mode": { "type": "string", "enum": ["blocked", "proxy_only", "direct_allowed"], "default": "proxy_only" },
+                    "allow_ipv6": { "type": "boolean", "default": false },
+                    "allow_private_ips": { "type": "boolean", "default": false },
+                    "allow_metadata_ips": { "type": "boolean", "default": false },
+                    "allowed_destinations": { "type": "array", "items": { "type": "string" } },
+                    "destinations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["alias", "host"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "alias": { "type": "string" },
+                                "host": { "type": "string" },
+                                "methods": { "type": "array", "items": { "type": "string" } },
+                                "paths": { "type": "array", "items": { "type": "string" } },
+                                "bind_grant": { "type": ["string", "null"] },
+                                "max_bytes_total": { "type": ["integer", "null"], "minimum": 0 },
+                                "max_requests": { "type": ["integer", "null"], "minimum": 0 },
+                                "trusted_source": { "type": "boolean", "default": false },
+                                "allow_confidential_egress": { "type": "boolean", "default": false }
+                            }
+                        }
+                    }
+                }
+            },
+            "credentials": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "allowed_grants": { "type": "array", "items": { "type": "string" } },
+                    "max_bytes_per_request": { "type": "integer", "minimum": 1, "default": 1048576 }
+                }
+            },
+            "approvals": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "require_on_write": { "type": "boolean", "default": true },
+                    "require_on_network_post": { "type": "boolean", "default": true },
+                    "default_ttl_secs": { "type": "integer", "minimum": 1, "default": 300 },
+                    "require_for": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["action"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "action": { "type": "string" },
+                                "methods": { "type": "array", "items": { "type": "string" } },
+                                "hosts": { "type": "array", "items": { "type": "string" } },
+                                "paths": { "type": "array", "items": { "type": "string" } },
+                                "binaries": { "type": "array", "items": { "type": "string" } },
+                                "reason": { "type": ["string", "null"] }
+                            }
+                        }
+                    }
+                }
+            },
+            "audit": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "log_path": { "type": "string", "default": ".wardline/audit.wlog" },
+                    "lock_mode": { "type": "string", "default": "exclusive_blocking" },
+                    "seal_interval_events": { "type": "integer", "minimum": 1, "default": 64 }
+                }
+            },
+            "operator_forbid": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "binaries": { "type": "array", "items": { "type": "string" } },
+                    "hosts": { "type": "array", "items": { "type": "string" } },
+                    "paths": { "type": "array", "items": { "type": "string" } }
+                }
+            },
+            "session": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "properties": {
+                    "setup": { "$ref": "#/$defs/sessionPhaseConfig" },
+                    "run": { "$ref": "#/$defs/sessionPhaseConfig" }
+                }
+            },
+            "provenance": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "enabled": { "type": "boolean", "default": true },
+                    "taint_external_http": { "type": "boolean", "default": true },
+                    "require_approval_when_tainted": { "type": "boolean", "default": true },
+                    "deny_mutating_when_tainted": { "type": "boolean", "default": false },
+                    "require_approval_on_escrow_commit": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        "$defs": {
+            "sessionPhaseConfig": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "properties": {
+                    "egress_mode": { "type": ["string", "null"], "enum": ["blocked", "proxy_only", "direct_allowed", null] },
+                    "allowed_destinations": { "type": "array", "items": { "type": "string" } },
+                    "allow_binaries": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        }
+    })
 }
 
 fn handle_cert(cmd: CertCmd) -> Result<()> {
@@ -1566,6 +1812,76 @@ fn handle_audit(cmd: AuditCmd) -> Result<()> {
                     proof.steps.len()
                 );
             }
+        }
+        AuditCmd::Tail {
+            log,
+            lines,
+            follow,
+            max_polls,
+            interval_ms,
+            since_ms,
+            until_ms,
+            session,
+            action,
+            decision,
+            raw,
+            no_color,
+        } => {
+            let opts = TailOptions {
+                lines,
+                follow,
+                interval_ms,
+                max_polls,
+                since_ms,
+                until_ms,
+                sessions: session,
+                actions: action,
+                decisions: decision,
+                raw,
+                color: !no_color,
+            };
+            let mut stdout = std::io::stdout().lock();
+            let _summary = tail_audit_log(&log, &opts, &mut stdout)?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_escrow(cmd: EscrowCmd) -> Result<()> {
+    match cmd {
+        EscrowCmd::Begin {
+            pipe,
+            label,
+            cert,
+            json,
+        } => {
+            let cert_chain = load_cert_optional(cert.as_deref())?;
+            let resp = send_pipe_request(&pipe, &GuardRequest::EscrowBegin { label, cert_chain })?;
+            print_guard_response(resp, json)?;
+        }
+        EscrowCmd::Status { pipe, json } => {
+            let resp = send_pipe_request(&pipe, &GuardRequest::EscrowStatus)?;
+            print_guard_response(resp, json)?;
+        }
+        EscrowCmd::Commit {
+            pipe,
+            ticket,
+            cert,
+            json,
+        } => {
+            let cert_chain = load_cert_optional(cert.as_deref())?;
+            let resp = send_pipe_request(
+                &pipe,
+                &GuardRequest::EscrowCommit {
+                    approval_ticket_id: ticket,
+                    cert_chain,
+                },
+            )?;
+            print_guard_response(resp, json)?;
+        }
+        EscrowCmd::Rollback { pipe, json } => {
+            let resp = send_pipe_request(&pipe, &GuardRequest::EscrowRollback)?;
+            print_guard_response(resp, json)?;
         }
     }
     Ok(())
@@ -2309,6 +2625,7 @@ fn main() -> Result<()> {
             policy,
             learn_out,
         } => handle_mcp(action, pipe, learn, policy, learn_out)?,
+        Commands::Escrow(cmd) => handle_escrow(cmd)?,
         Commands::Demo { json } => handle_demo(json)?,
     }
     Ok(())
@@ -2349,6 +2666,7 @@ mod tests {
         for argv in [
             vec!["wardline", "policy", "show", "--policy", "schemas/wardline.v1.toml", "--json"],
             vec!["wardline", "policy", "eval-exec", "--policy", "schemas/wardline.v1.toml", "whoami.exe"],
+            vec!["wardline", "policy", "schema"],
             vec!["wardline", "check-net", "--policy", "schemas/wardline.v1.toml", "https://api.github.com/user"],
             vec!["wardline", "cert", "inspect", "--cert", "c.json"],
             vec!["wardline", "cert", "list", "--state-dir", ".wardline"],
@@ -2359,6 +2677,11 @@ mod tests {
             vec!["wardline", "audit", "stats", "--log", "a.wlog", "--json"],
             vec!["wardline", "audit", "export", "--log", "a.wlog", "--format", "csv"],
             vec!["wardline", "audit", "proof", "--log", "a.wlog", "--index", "0"],
+            vec!["wardline", "audit", "tail", "--log", "a.wlog", "--lines", "10", "--follow", "--max-polls", "2", "--interval-ms", "100", "--since-ms", "1", "--until-ms", "9", "--session", "s1", "--action", "exec", "--decision", "deny", "--raw", "--no-color"],
+            vec!["wardline", "escrow", "begin", "--label", "refactor", "--json"],
+            vec!["wardline", "escrow", "status", "--json"],
+            vec!["wardline", "escrow", "commit", "--json"],
+            vec!["wardline", "escrow", "rollback", "--json"],
             vec!["wardline", "panic", "--log", "a.wlog", "--reason", "drill"],
             vec!["wardline", "image", "verify", "--dir", "img", "--pubkey", "00"],
             vec!["wardline", "mcp", "--pipe", r"\\.\pipe\wardline_guard"],
@@ -2379,5 +2702,12 @@ mod tests {
                 path_prefix: "/repos".into(),
             }
         );
+
+        let schema = policy_manifest_json_schema();
+        assert_eq!(
+            schema["properties"]["filesystem"]["properties"]["workspace_mode"]["enum"][3],
+            "escrow"
+        );
+        assert!(schema["properties"]["provenance"].is_object());
     }
 }

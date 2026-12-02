@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
-use wardline_core::capability::parse_canonical_destination;
+use wardline_core::capability::{host_matches_pattern, parse_canonical_destination};
 use wardline_core::path::{looks_like_windows_path, normalize_host_lexical_path};
 use wardline_core::{ArchExecutionMode, IsolationLevel};
 
-use crate::sessions::SessionConfig;
+use crate::sessions::{SessionConfig, SessionPhase};
 use crate::PolicyError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -70,6 +70,8 @@ pub enum WorkspaceMode {
     InPlace,
     #[serde(rename = "session-copy", alias = "session_copy")]
     SessionCopy,
+    #[serde(rename = "escrow")]
+    Escrow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -98,6 +100,10 @@ pub struct DestinationAlias {
     pub max_bytes_total: Option<u64>,
     #[serde(default)]
     pub max_requests: Option<u64>,
+    #[serde(default)]
+    pub trusted_source: bool,
+    #[serde(default)]
+    pub allow_confidential_egress: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -202,6 +208,32 @@ impl Default for AuditConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenancePolicyConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub taint_external_http: bool,
+    #[serde(default = "default_true")]
+    pub require_approval_when_tainted: bool,
+    #[serde(default)]
+    pub deny_mutating_when_tainted: bool,
+    #[serde(default)]
+    pub require_approval_on_escrow_commit: bool,
+}
+
+impl Default for ProvenancePolicyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            taint_external_http: true,
+            require_approval_when_tainted: true,
+            deny_mutating_when_tainted: false,
+            require_approval_on_escrow_commit: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyManifest {
     pub version: u32,
     pub name: String,
@@ -222,6 +254,8 @@ pub struct PolicyManifest {
     pub operator_forbid: OperatorForbidConfig,
     #[serde(default)]
     pub session: Option<SessionConfig>,
+    #[serde(default)]
+    pub provenance: ProvenancePolicyConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +265,25 @@ pub struct DestinationRule {
     pub port: u16,
     pub path_prefix: String,
     pub allow_subpaths: bool,
+}
+
+impl DestinationRule {
+    pub fn matches(&self, scheme: &str, host: &str, port: u16, path: &str) -> bool {
+        if self.scheme != scheme || self.port != port {
+            return false;
+        }
+        if !host_matches_pattern(host, &self.host_pattern) {
+            return false;
+        }
+        if self.allow_subpaths {
+            if self.path_prefix == "/" {
+                return true;
+            }
+            path == self.path_prefix || path.starts_with(&format!("{}/", self.path_prefix))
+        } else {
+            path == self.path_prefix
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -334,51 +387,12 @@ impl CompiledPolicy {
             })
             .collect();
 
-        let mut destination_rules = Vec::with_capacity(manifest.network.allowed_destinations.len());
-        let mut push_dest_pat = |pat: &str| -> Result<(), PolicyError> {
-            let (scheme, host, port, raw_path) = parse_canonical_destination(pat)
-                .map_err(|e| PolicyError::Validation(format!("allowed_destination '{pat}': {e}")))?;
-            let (path_prefix, allow_subpaths) = if let Some(stripped) = raw_path.strip_suffix("/**") {
-                (
-                    if stripped.is_empty() {
-                        "/".to_string()
-                    } else {
-                        stripped.to_string()
-                    },
-                    true,
-                )
-            } else {
-                (raw_path, false)
-            };
-            destination_rules.push(DestinationRule {
-                scheme,
-                host_pattern: host,
-                port,
-                path_prefix,
-                allow_subpaths,
-            });
-            Ok(())
-        };
+        let destination_rules = compile_destination_rules(&manifest.network)?;
 
-        for pat in &manifest.network.allowed_destinations {
-            push_dest_pat(pat)?;
-        }
-        for alias in &manifest.network.destinations {
-            let base = if alias.host.contains("://") {
-                alias.host.trim_end_matches('/').to_string()
-            } else {
-                format!("https://{}", alias.host.trim_end_matches('/'))
-            };
-            if alias.paths.is_empty() {
-                push_dest_pat(&format!("{base}/**"))?;
-            } else {
-                for p in &alias.paths {
-                    let clean_p = if p.starts_with('/') {
-                        p.clone()
-                    } else {
-                        format!("/{p}")
-                    };
-                    push_dest_pat(&format!("{base}{clean_p}"))?;
+        if let Some(ref session) = manifest.session {
+            for phase_cfg in [&session.setup, &session.run].into_iter().flatten() {
+                for pat in &phase_cfg.allowed_destinations {
+                    let _ = parse_destination_rule(pat)?;
                 }
             }
         }
@@ -392,6 +406,30 @@ impl CompiledPolicy {
         })
     }
 
+    pub fn with_session_phase(&self, phase: SessionPhase) -> CompiledPolicy {
+        let mut next = self.clone();
+        let phase_cfg = match phase {
+            SessionPhase::Setup => self.manifest.session.as_ref().and_then(|s| s.setup.as_ref()),
+            SessionPhase::Run => self.manifest.session.as_ref().and_then(|s| s.run.as_ref()),
+        };
+        let Some(cfg) = phase_cfg else {
+            return next;
+        };
+        if let Some(mode) = cfg.egress_mode {
+            next.manifest.network.egress_mode = mode;
+        }
+        if !cfg.allow_binaries.is_empty() {
+            next.manifest.execution.allow_binaries = cfg.allow_binaries.clone();
+        }
+        if !cfg.allowed_destinations.is_empty() {
+            next.manifest.network.allowed_destinations = cfg.allowed_destinations.clone();
+            if let Ok(rules) = compile_destination_rules(&next.manifest.network) {
+                next.destination_rules = rules;
+            }
+        }
+        next
+    }
+
     pub fn resolve_destination_alias(&self, alias_or_host: &str) -> Option<&DestinationAlias> {
         self.manifest.network.destinations.iter().find(|d| {
             d.alias.eq_ignore_ascii_case(alias_or_host)
@@ -402,4 +440,99 @@ impl CompiledPolicy {
                     .is_some_and(|h| h.split(['/', ':']).next().is_some_and(|hn| hn.eq_ignore_ascii_case(alias_or_host)))
         })
     }
+
+    pub fn resolve_destination_for_url(&self, raw_url: &str) -> Option<&DestinationAlias> {
+        let (scheme, host, port, path) = parse_canonical_destination(raw_url).ok()?;
+        self.manifest
+            .network
+            .destinations
+            .iter()
+            .find(|alias| alias_matches_destination(alias, &scheme, &host, port, &path))
+    }
+
+    pub fn is_trusted_http_source(&self, raw_url: &str) -> bool {
+        let Ok((scheme, host, port, path)) = parse_canonical_destination(raw_url) else {
+            return false;
+        };
+        let mut any_matched = false;
+        for alias in &self.manifest.network.destinations {
+            if alias_matches_destination(alias, &scheme, &host, port, &path) {
+                any_matched = true;
+                if !alias.trusted_source {
+                    return false;
+                }
+            }
+        }
+        any_matched
+    }
+}
+
+fn alias_matches_destination(
+    alias: &DestinationAlias,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+) -> bool {
+    let Ok(rules) = compile_alias_rules(alias) else {
+        return false;
+    };
+    rules.iter().any(|r| r.matches(scheme, host, port, path))
+}
+
+fn compile_alias_rules(alias: &DestinationAlias) -> Result<Vec<DestinationRule>, PolicyError> {
+    let base = if alias.host.contains("://") {
+        alias.host.trim_end_matches('/').to_string()
+    } else {
+        format!("https://{}", alias.host.trim_end_matches('/'))
+    };
+    let mut rules = Vec::new();
+    if alias.paths.is_empty() {
+        rules.push(parse_destination_rule(&format!("{base}/**"))?);
+    } else {
+        for p in &alias.paths {
+            let clean_p = if p.starts_with('/') {
+                p.clone()
+            } else {
+                format!("/{p}")
+            };
+            rules.push(parse_destination_rule(&format!("{base}{clean_p}"))?);
+        }
+    }
+    Ok(rules)
+}
+
+fn parse_destination_rule(pat: &str) -> Result<DestinationRule, PolicyError> {
+    let (scheme, host, port, raw_path) = parse_canonical_destination(pat)
+        .map_err(|e| PolicyError::Validation(format!("allowed_destination '{pat}': {e}")))?;
+    let (path_prefix, allow_subpaths) = if let Some(stripped) = raw_path.strip_suffix("/**") {
+        (
+            if stripped.is_empty() {
+                "/".to_string()
+            } else {
+                stripped.to_string()
+            },
+            true,
+        )
+    } else {
+        (raw_path, false)
+    };
+    Ok(DestinationRule {
+        scheme,
+        host_pattern: host,
+        port,
+        path_prefix,
+        allow_subpaths,
+    })
+}
+
+fn compile_destination_rules(network: &NetworkConfig) -> Result<Vec<DestinationRule>, PolicyError> {
+    let mut destination_rules = Vec::with_capacity(network.allowed_destinations.len());
+    for pat in &network.allowed_destinations {
+        destination_rules.push(parse_destination_rule(pat)?);
+    }
+    for alias in &network.destinations {
+        destination_rules.extend(compile_alias_rules(alias)?);
+    }
+    Ok(destination_rules)
 }

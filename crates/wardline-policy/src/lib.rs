@@ -15,7 +15,8 @@ pub use explain::{render_policy_summary, PolicyExplanation};
 pub use manifest::{
     ApprovalConfig, ApprovalRule, ArchitectureConfig, AuditConfig, CompiledPolicy,
     CredentialsConfig, DestinationAlias, DestinationRule, EgressMode, ExecutionConfig,
-    FilesystemConfig, NetworkConfig, OperatorForbidConfig, PolicyManifest, WorkspaceMode,
+    FilesystemConfig, NetworkConfig, OperatorForbidConfig, PolicyManifest,
+    ProvenancePolicyConfig, WorkspaceMode,
 };
 pub use sessions::{SessionConfig, SessionPhase, SessionPhaseConfig, SessionState};
 

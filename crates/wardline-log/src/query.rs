@@ -76,6 +76,77 @@ pub fn event_metadata(event: &AuditEvent) -> (&'static str, Option<&str>, Option
         }
         AuditEvent::Checkpoint => ("checkpoint", None, Some("checkpoint"), None),
         AuditEvent::PanicFreeze { .. } => ("panic_freeze", Some("panic"), Some("freeze"), None),
+        AuditEvent::ProvenanceRatcheted {
+            session_id,
+            integrity,
+            source,
+            ..
+        } => (
+            "provenance_ratcheted",
+            Some(source.as_str()),
+            Some(integrity.as_str()),
+            Some(session_id.as_str()),
+        ),
+        AuditEvent::ProvenanceViolation {
+            session_id, action, ..
+        } => (
+            "provenance_violation",
+            Some(action.as_str()),
+            Some("deny"),
+            Some(session_id.as_str()),
+        ),
+        AuditEvent::OpaqueHandleMinted {
+            session_id,
+            handle_id,
+            ..
+        } => (
+            "opaque_handle_minted",
+            Some(handle_id.as_str()),
+            Some("mint"),
+            Some(session_id.as_str()),
+        ),
+        AuditEvent::OpaqueHandleDereferenced {
+            session_id, sink, ..
+        } => (
+            "opaque_handle_dereferenced",
+            Some(sink.as_str()),
+            Some("dereference"),
+            Some(session_id.as_str()),
+        ),
+        AuditEvent::EscrowStarted {
+            session_id, tx_id, ..
+        } => (
+            "escrow_started",
+            Some(tx_id.as_str()),
+            Some("begin"),
+            Some(session_id.as_str()),
+        ),
+        AuditEvent::EscrowCommitted {
+            session_id, tx_id, ..
+        } => (
+            "escrow_committed",
+            Some(tx_id.as_str()),
+            Some("commit"),
+            Some(session_id.as_str()),
+        ),
+        AuditEvent::EscrowRolledBack {
+            session_id, tx_id, ..
+        } => (
+            "escrow_rolled_back",
+            Some(tx_id.as_str()),
+            Some("rollback"),
+            Some(session_id.as_str()),
+        ),
+        AuditEvent::SessionPhaseChanged {
+            session_id,
+            to_phase,
+            ..
+        } => (
+            "session_phase_changed",
+            Some(to_phase.as_str()),
+            Some("phase"),
+            Some(session_id.as_str()),
+        ),
     }
 }
 

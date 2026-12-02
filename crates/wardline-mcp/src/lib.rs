@@ -235,6 +235,12 @@ struct ReadArgs {
     #[serde(default)]
     max_bytes: Option<usize>,
     #[serde(default)]
+    as_opaque_handle: bool,
+    #[serde(default)]
+    allowed_hosts: Vec<String>,
+    #[serde(default)]
+    allow_fs_write: Option<bool>,
+    #[serde(default)]
     cert_chain: Option<WardCertChain>,
 }
 
@@ -375,6 +381,9 @@ impl<T: GuardTransport> McpServer<T> {
                 Ok(GuardRequest::BrokerFileRead {
                     path: a.path,
                     max_bytes: a.max_bytes,
+                    as_opaque_handle: a.as_opaque_handle,
+                    allowed_hosts: a.allowed_hosts,
+                    allow_fs_write: a.allow_fs_write,
                     cert_chain: a.cert_chain,
                 })
             }
