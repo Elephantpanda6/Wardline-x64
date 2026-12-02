@@ -99,6 +99,11 @@ fn buildSeatbeltProfile(
     } else {
         try buf.appendSlice(px.alloc, "(version 1)\n(allow default)\n(deny network*)\n");
     }
+    // On macOS 15/26+, `(deny sysctl-write)` following a wildcard `(allow default)` without a
+    // subsequent explicit `(allow sysctl-read)` causes libsandbox to refuse `sysctl-read`
+    // (including `hw.pagesize_compat`), making `sysconf(_SC_PAGESIZE)` return -1 and
+    // aborting Rust/libc stack guard-page `mmap(MAP_FIXED)` with EINVAL. Deny `sysctl*`
+    // and `sysctl-write` first, then explicitly re-allow `sysctl-read`.
     try buf.appendSlice(
         px.alloc,
         "(deny mach-lookup\n" ++
@@ -110,7 +115,10 @@ fn buildSeatbeltProfile(
             "  (global-name \"com.apple.windowserver.active\")\n" ++
             "  (global-name \"com.apple.tccd\")\n" ++
             "  (global-name \"com.apple.tccd.system\"))\n" ++
-            "(deny sysctl-write)\n",
+            "(deny iokit-open)\n" ++
+            "(deny sysctl*)\n" ++
+            "(deny sysctl-write)\n" ++
+            "(allow sysctl-read)\n",
     );
 
     try buf.appendSlice(px.alloc, "(deny file-read-data)\n(allow file-read-data\n  (literal \"/\")\n");
@@ -363,7 +371,7 @@ export fn wl_harden_current_process_dacl(out_win32_err: ?*u32) callconv(.c) u32 
     return px.hardenProcessCommon(e);
 }
 
-test "Seatbelt SBPL profile denies sensitive mach-lookup services, sysctl-write, and network" {
+test "Seatbelt SBPL profile denies sensitive mach-lookup, iokit-open, sysctl-write while re-allowing sysctl-read after deny" {
     const prof = try buildSeatbeltProfile("/usr/bin/true", "/tmp/ro", "/tmp/rw", true);
     defer px.alloc.free(prof);
     try std.testing.expect(std.mem.indexOf(u8, prof, "(deny network*)") != null);
@@ -373,5 +381,8 @@ test "Seatbelt SBPL profile denies sensitive mach-lookup services, sysctl-write,
     try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.pasteboard.1") != null);
     try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.coreservices.appleevents") != null);
     try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.tccd") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prof, "(deny sysctl-write)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "(deny iokit-open)") != null);
+    const deny_sysctl_write = std.mem.indexOf(u8, prof, "(deny sysctl-write)") orelse return error.TestUnexpectedResult;
+    const allow_sysctl_read = std.mem.indexOf(u8, prof, "(allow sysctl-read)") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(deny_sysctl_write < allow_sysctl_read);
 }
