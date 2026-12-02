@@ -26,9 +26,18 @@ const LL_MAKE_BLOCK: u64 = 1 << 11;
 const LL_MAKE_SYM: u64 = 1 << 12;
 const LL_REFER: u64 = 1 << 13;
 const LL_TRUNCATE: u64 = 1 << 14;
+const LL_IOCTL_DEV: u64 = 1 << 15;
+
+const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
 
 const RulesetAttr = extern struct {
     handled_access_fs: u64,
+};
+
+const RulesetAttrV4 = extern struct {
+    handled_access_fs: u64,
+    handled_access_net: u64,
 };
 
 const PathBeneathAttr = extern struct {
@@ -246,23 +255,43 @@ fn applyLandlock(ctx: *const px.PreExecContext) px.PreExecResult {
         LL_MAKE_FIFO | LL_MAKE_BLOCK | LL_MAKE_SYM;
     if (abi >= 2) handled |= LL_REFER;
     if (abi >= 3) handled |= LL_TRUNCATE;
+    if (abi >= 5) handled |= LL_IOCTL_DEV;
 
-    const attr = RulesetAttr{ .handled_access_fs = handled };
-    const rc_rs = linux.syscall3(.landlock_create_ruleset, @intFromPtr(&attr), @sizeOf(RulesetAttr), 0);
-    const s_rs: isize = @bitCast(rc_rs);
-    if (s_rs < 0) {
-        return .{
-            .status = .appcontainer,
-            .errno_val = @intCast(-s_rs),
-            .detail = "landlock_create_ruleset failed",
-        };
-    }
-    const rs_fd: c_int = @intCast(s_rs);
+    const rs_fd: c_int = blk: {
+        if (abi >= 4) {
+            const attr_v4 = RulesetAttrV4{
+                .handled_access_fs = handled,
+                .handled_access_net = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP,
+            };
+            const rc_rs = linux.syscall3(.landlock_create_ruleset, @intFromPtr(&attr_v4), @sizeOf(RulesetAttrV4), 0);
+            const s_rs: isize = @bitCast(rc_rs);
+            if (s_rs < 0) {
+                return .{
+                    .status = .appcontainer,
+                    .errno_val = @intCast(-s_rs),
+                    .detail = "landlock_create_ruleset(v4+) failed",
+                };
+            }
+            break :blk @intCast(s_rs);
+        } else {
+            const attr = RulesetAttr{ .handled_access_fs = handled };
+            const rc_rs = linux.syscall3(.landlock_create_ruleset, @intFromPtr(&attr), @sizeOf(RulesetAttr), 0);
+            const s_rs: isize = @bitCast(rc_rs);
+            if (s_rs < 0) {
+                return .{
+                    .status = .appcontainer,
+                    .errno_val = @intCast(-s_rs),
+                    .detail = "landlock_create_ruleset failed",
+                };
+            }
+            break :blk @intCast(s_rs);
+        }
+    };
     defer _ = c.close(rs_fd);
 
     const ro_dir = (LL_READ_FILE | LL_READ_DIR | LL_EXEC) & handled;
     const ro_file = (LL_READ_FILE | LL_EXEC) & handled;
-    const rw_dir = handled;
+    const rw_dir = handled & ~LL_IOCTL_DEV;
     const rw_file = (LL_READ_FILE | LL_WRITE_FILE | LL_EXEC | LL_TRUNCATE) & handled;
 
     const sys_ro_paths = [_][*:0]const u8{
@@ -310,32 +339,63 @@ fn applyLandlock(ctx: *const px.PreExecContext) px.PreExecResult {
     return .{};
 }
 
-const DENIED_SECCOMP_SYSCALLS = [_]linux.SYS{
-    .ptrace,
-    .process_vm_readv,
-    .process_vm_writev,
-    .mount,
-    .umount2,
-    .kexec_load,
-    .init_module,
-    .finit_module,
-    .bpf,
-    .io_uring_setup,
-    .keyctl,
-    .chroot,
-    .pivot_root,
-    .unshare,
-    .setns,
-    .open_tree,
-    .move_mount,
-    .fsopen,
-    .fsconfig,
-    .fsmount,
-    .fspick,
-    .mount_setattr,
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+const CANDIDATE_DENIED_SYSCALL_NAMES = [_][]const u8{
+    "ptrace",
+    "process_vm_readv",
+    "process_vm_writev",
+    "mount",
+    "umount2",
+    "kexec_load",
+    "init_module",
+    "finit_module",
+    "bpf",
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
+    "keyctl",
+    "add_key",
+    "request_key",
+    "userfaultfd",
+    "perf_event_open",
+    "chroot",
+    "pivot_root",
+    "unshare",
+    "setns",
+    "open_tree",
+    "move_mount",
+    "fsopen",
+    "fsconfig",
+    "fsmount",
+    "fspick",
+    "mount_setattr",
 };
 
-const SECCOMP_FILTER_LEN = 3 + 1 + DENIED_SECCOMP_SYSCALLS.len + 6 + 3;
+const DENIED_SECCOMP_SYSCALLS = blk: {
+    @setEvalBranchQuota(5000);
+    var list: []const linux.SYS = &.{};
+    for (CANDIDATE_DENIED_SYSCALL_NAMES) |name| {
+        if (@hasField(linux.SYS, name)) {
+            list = list ++ &[_]linux.SYS{@field(linux.SYS, name)};
+        }
+    }
+    break :blk list;
+};
+
+const DENIED_SOCKET_FAMILIES = [_]u32{
+    2, // AF_INET
+    10, // AF_INET6
+    16, // AF_NETLINK
+    17, // AF_PACKET
+    29, // AF_CAN
+    31, // AF_BLUETOOTH
+    38, // AF_ALG
+    40, // AF_VSOCK
+    44, // AF_XDP
+};
+
+const SECCOMP_FILTER_LEN = 5 + DENIED_SECCOMP_SYSCALLS.len + 2 + DENIED_SOCKET_FAMILIES.len + 4;
 
 pub fn buildSeccompFilter(arch_const: u32) [SECCOMP_FILTER_LEN]SockFilter {
     const BPF_LD: u16 = 0x00;
@@ -343,6 +403,7 @@ pub fn buildSeccompFilter(arch_const: u32) [SECCOMP_FILTER_LEN]SockFilter {
     const BPF_ABS: u16 = 0x20;
     const BPF_JMP: u16 = 0x05;
     const BPF_JEQ: u16 = 0x10;
+    const BPF_JGE: u16 = 0x30;
     const BPF_K: u16 = 0x00;
     const BPF_RET: u16 = 0x06;
 
@@ -355,20 +416,30 @@ pub fn buildSeccompFilter(arch_const: u32) [SECCOMP_FILTER_LEN]SockFilter {
     const ret_eacces: u32 = linux.SECCOMP.RET.ERRNO | 13;
     const ret_eperm: u32 = linux.SECCOMP.RET.ERRNO | 1;
 
+    const n = DENIED_SECCOMP_SYSCALLS.len;
+    const m = DENIED_SOCKET_FAMILIES.len;
+    const sock_idx = 5 + n;
+    const ret_base = sock_idx + 2 + m;
+    const eperm_idx = ret_base + 0;
+    const allow_idx = ret_base + 1;
+    const eacces_idx = ret_base + 2;
+    const kill_idx = ret_base + 3;
+
     var f: [SECCOMP_FILTER_LEN]SockFilter = undefined;
     f[0] = bpfStmt(BPF_LD | BPF_W | BPF_ABS, off_arch);
     f[1] = bpfJump(BPF_JMP | BPF_JEQ | BPF_K, arch_const, 1, 0);
     f[2] = bpfStmt(BPF_RET | BPF_K, ret_kill);
     f[3] = bpfStmt(BPF_LD | BPF_W | BPF_ABS, off_nr);
-
-    const n = DENIED_SECCOMP_SYSCALLS.len;
-    const sock_idx = 4 + n;
-    const eperm_idx = sock_idx + 6;
-    const allow_idx = eperm_idx + 1;
-    const eacces_idx = eperm_idx + 2;
+    // Reject x32 ABI syscalls (nr >= 0x40000000) and out-of-range numbers on all architectures.
+    f[4] = bpfJump(
+        BPF_JMP | BPF_JGE | BPF_K,
+        X32_SYSCALL_BIT,
+        @intCast(kill_idx - 5),
+        0,
+    );
 
     for (DENIED_SECCOMP_SYSCALLS, 0..) |sys_id, k| {
-        const idx = 4 + k;
+        const idx = 5 + k;
         f[idx] = bpfJump(
             BPF_JMP | BPF_JEQ | BPF_K,
             @intCast(@intFromEnum(sys_id)),
@@ -384,18 +455,20 @@ pub fn buildSeccompFilter(arch_const: u32) [SECCOMP_FILTER_LEN]SockFilter {
         @intCast(allow_idx - (sock_idx + 1)),
     );
     f[sock_idx + 1] = bpfStmt(BPF_LD | BPF_W | BPF_ABS, off_arg0);
-    f[sock_idx + 2] = bpfJump(BPF_JMP | BPF_JEQ | BPF_K, 2, @intCast(eacces_idx - (sock_idx + 3)), 0);
-    f[sock_idx + 3] = bpfJump(BPF_JMP | BPF_JEQ | BPF_K, 10, @intCast(eacces_idx - (sock_idx + 4)), 0);
-    f[sock_idx + 4] = bpfJump(BPF_JMP | BPF_JEQ | BPF_K, 16, @intCast(eacces_idx - (sock_idx + 5)), 0);
-    f[sock_idx + 5] = bpfJump(
-        BPF_JMP | BPF_JEQ | BPF_K,
-        17,
-        @intCast(eacces_idx - (sock_idx + 6)),
-        @intCast(allow_idx - (sock_idx + 6)),
-    );
+    for (DENIED_SOCKET_FAMILIES, 0..) |fam, j| {
+        const idx = sock_idx + 2 + j;
+        const jf_delta: u8 = if (j + 1 == m) @intCast(allow_idx - (idx + 1)) else 0;
+        f[idx] = bpfJump(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            fam,
+            @intCast(eacces_idx - (idx + 1)),
+            jf_delta,
+        );
+    }
     f[eperm_idx] = bpfStmt(BPF_RET | BPF_K, ret_eperm);
     f[allow_idx] = bpfStmt(BPF_RET | BPF_K, ret_allow);
     f[eacces_idx] = bpfStmt(BPF_RET | BPF_K, ret_eacces);
+    f[kill_idx] = bpfStmt(BPF_RET | BPF_K, ret_kill);
     return f;
 }
 
@@ -414,6 +487,10 @@ fn evalBpfFilterForTest(filter: []const SockFilter, arch: u32, nr: u32, arg0: u3
             },
             0x15 => { // BPF_JMP | BPF_JEQ | BPF_K
                 const delta: usize = if (acc == insn.k) insn.jt else insn.jf;
+                pc += 1 + delta;
+            },
+            0x35 => { // BPF_JMP | BPF_JGE | BPF_K
+                const delta: usize = if (acc >= insn.k) insn.jt else insn.jf;
                 pc += 1 + delta;
             },
             0x06 => return insn.k, // BPF_RET | BPF_K
@@ -659,16 +736,20 @@ export fn wl_harden_current_process_dacl(out_win32_err: ?*u32) callconv(.c) u32 
     return px.hardenProcessCommon(e);
 }
 
-test "seccomp-bpf filter validates native arch, mount API blocks, and socket families" {
+test "seccomp-bpf filter validates native arch, blocks x32 ABI, mount/uring APIs, and socket families" {
     const arch_const: u32 = if (builtin.cpu.arch == .aarch64) 0xC000_00B7 else 0xC000_003E;
     const f = buildSeccompFilter(arch_const);
     try std.testing.expectEqual(linux.SECCOMP.RET.KILL_PROCESS, evalBpfFilterForTest(&f, 0xDEAD_BEEF, sysNum(.read), 0));
+    try std.testing.expectEqual(linux.SECCOMP.RET.KILL_PROCESS, evalBpfFilterForTest(&f, arch_const, X32_SYSCALL_BIT | sysNum(.ptrace), 0));
+    try std.testing.expectEqual(linux.SECCOMP.RET.KILL_PROCESS, evalBpfFilterForTest(&f, arch_const, X32_SYSCALL_BIT | sysNum(.socket), 1));
+    try std.testing.expectEqual(linux.SECCOMP.RET.KILL_PROCESS, evalBpfFilterForTest(&f, arch_const, X32_SYSCALL_BIT | sysNum(.read), 0));
     try std.testing.expectEqual(linux.SECCOMP.RET.ALLOW, evalBpfFilterForTest(&f, arch_const, sysNum(.read), 0));
     try std.testing.expectEqual(linux.SECCOMP.RET.ALLOW, evalBpfFilterForTest(&f, arch_const, sysNum(.socket), 1));
     for (DENIED_SECCOMP_SYSCALLS) |s| {
         try std.testing.expectEqual(linux.SECCOMP.RET.ERRNO | 1, evalBpfFilterForTest(&f, arch_const, @intCast(@intFromEnum(s)), 0));
     }
-    for ([_]u32{ 2, 10, 16, 17 }) |fam| {
+    for (DENIED_SOCKET_FAMILIES) |fam| {
         try std.testing.expectEqual(linux.SECCOMP.RET.ERRNO | 13, evalBpfFilterForTest(&f, arch_const, sysNum(.socket), fam));
     }
+    try std.testing.expectEqual(@sizeOf(RulesetAttrV4), 16);
 }

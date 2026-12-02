@@ -99,6 +99,14 @@ fn buildSeatbeltProfile(
     } else {
         try buf.appendSlice(px.alloc, "(version 1)\n(allow default)\n(deny network*)\n");
     }
+    try buf.appendSlice(
+        px.alloc,
+        "(deny mach-lookup)\n" ++
+            "(allow mach-lookup (global-name \"com.apple.system.logger\") (global-name \"com.apple.system.notification_center\") (global-name \"com.apple.cfprefsd.daemon\"))\n" ++
+            "(deny ipc-posix-shm*)\n" ++
+            "(deny iokit-open)\n" ++
+            "(deny sysctl-write)\n",
+    );
 
     try buf.appendSlice(px.alloc, "(deny file-read-data)\n(allow file-read-data\n  (literal \"/\")\n");
     const sys_ro = [_][]const u8{
@@ -146,11 +154,33 @@ fn buildSeatbeltProfile(
     return owned[0 .. owned.len - 1 :0];
 }
 
+fn applyMacosPreExecRlimits(timeout_ms: u32) void {
+    const zero_core = c.rlimit{ .cur = 0, .max = 0 };
+    _ = c.setrlimit(.CORE, &zero_core);
+
+    var cur_nofile: c.rlimit = undefined;
+    if (c.getrlimit(.NOFILE, &cur_nofile) == 0 and cur_nofile.cur > 256) {
+        const nofile_lim = c.rlimit{
+            .cur = 256,
+            .max = @min(cur_nofile.max, 256),
+        };
+        _ = c.setrlimit(.NOFILE, &nofile_lim);
+    }
+
+    if (timeout_ms > 0) {
+        const secs: c.rlim_t = @intCast((@as(u64, timeout_ms) + 999) / 1000 + 2);
+        const cpu_lim = c.rlimit{ .cur = secs, .max = secs };
+        _ = c.setrlimit(.CPU, &cpu_lim);
+    }
+}
+
 fn macosPreExec(
     ctx: *const px.PreExecContext,
     _: [*:null]const ?[*:0]const u8,
     _: [*:null]const ?[*:0]const u8,
 ) px.PreExecResult {
+    applyMacosPreExecRlimits(ctx.timeout_ms);
+
     if (ctx.isolation_level == @intFromEnum(common.WlIsolationLevel.l0_restricted_job)) {
         return .{};
     }
@@ -326,4 +356,16 @@ export fn wl_set_owner_only_dacl_utf8(
 export fn wl_harden_current_process_dacl(out_win32_err: ?*u32) callconv(.c) u32 {
     const e = out_win32_err orelse return @intFromEnum(common.WlStatusCode.invalid_arg);
     return px.hardenProcessCommon(e);
+}
+
+test "Seatbelt SBPL profile denies mach-lookup, posix-shm, iokit, sysctl-write, and network" {
+    const prof = try buildSeatbeltProfile("/usr/bin/true", "/tmp/ro", "/tmp/rw", true);
+    defer px.alloc.free(prof);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "(deny network*)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "(deny process-fork)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "(deny mach-lookup)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.system.logger") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "(deny ipc-posix-shm*)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "(deny iokit-open)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "(deny sysctl-write)") != null);
 }

@@ -332,7 +332,36 @@ mod impl_ipc {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, MutexGuard};
     use std::time::Duration;
+
+    static BIND_UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+    struct UmaskGuard<'a> {
+        _guard: MutexGuard<'a, ()>,
+        prev: libc::mode_t,
+    }
+
+    impl<'a> UmaskGuard<'a> {
+        fn acquire_077() -> Self {
+            let guard = BIND_UMASK_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = unsafe { libc::umask(0o077) };
+            Self {
+                _guard: guard,
+                prev,
+            }
+        }
+    }
+
+    impl Drop for UmaskGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::umask(self.prev);
+            }
+        }
+    }
 
     fn verify_peer_uid(stream: &UnixStream) -> io::Result<()> {
         let my_uid = unsafe { libc::geteuid() };
@@ -360,21 +389,29 @@ mod impl_ipc {
             }
             Ok(())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         {
-            let mut euid: libc::uid_t = u32::MAX;
-            let mut egid: libc::gid_t = u32::MAX;
-            let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+            let mut peer_uid: libc::uid_t = libc::uid_t::MAX;
+            let mut peer_gid: libc::gid_t = libc::gid_t::MAX;
+            let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
             if rc != 0 {
                 return Err(io::Error::last_os_error());
             }
-            if euid != my_uid {
+            if peer_uid != my_uid {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!("peer uid {euid} rejected (expected {my_uid})"),
+                    format!("peer uid {peer_uid} rejected (expected {my_uid})"),
                 ));
             }
             Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+        {
+            let _ = (stream, my_uid);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "peer UID authentication unsupported on this Unix target",
+            ))
         }
     }
 
@@ -399,7 +436,13 @@ mod impl_ipc {
             }
         }
 
-        if sock_path.exists() {
+        if let Ok(meta) = sock_path.symlink_metadata() {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink at unix socket path '{sock_path_str}'"),
+                ));
+            }
             if UnixStream::connect(sock_path).is_ok() {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
@@ -409,7 +452,11 @@ mod impl_ipc {
             std::fs::remove_file(sock_path)?;
         }
 
-        let listener = UnixListener::bind(sock_path)?;
+        // Hold umask(0o077) across bind() so the socket inode has zero group/other permissions from creation.
+        let listener = {
+            let _umask = UmaskGuard::acquire_077();
+            UnixListener::bind(sock_path)?
+        };
         std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
 
@@ -567,4 +614,60 @@ where
         on_payload,
         on_invalid_len,
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    #[test]
+    fn uds_server_sets_0600_mode_and_authenticates_same_uid_peer() {
+        let dir = std::env::temp_dir().join(format!(
+            "wardline_ipc_test_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("guard.sock");
+        let sock_str = sock.to_string_lossy().into_owned();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let srv_path = sock_str.clone();
+        let handle = std::thread::spawn(move || {
+            serve_unix_uds(
+                &srv_path,
+                4096,
+                &stop_srv,
+                Some(1),
+                Some(tx),
+                |payload| {
+                    let mut resp = Vec::with_capacity(4 + payload.len());
+                    resp.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                    resp.extend_from_slice(payload);
+                    Ok(resp)
+                },
+                |_| Ok(vec![0, 0, 0, 0]),
+            )
+            .unwrap();
+        });
+
+        rx.recv().unwrap();
+        let mode = std::fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let mut client = LocalIpcClient::connect(&sock_str).unwrap();
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&4u32.to_le_bytes());
+        wire.extend_from_slice(b"ping");
+        let reply = client.exchange_framed(&wire, 4096).unwrap();
+        assert_eq!(reply, b"ping");
+
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
