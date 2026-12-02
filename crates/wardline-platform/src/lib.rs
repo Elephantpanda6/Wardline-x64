@@ -1,4 +1,5 @@
 pub mod acl;
+pub mod cow;
 pub mod custody;
 pub mod flock;
 pub mod fs_safe;
