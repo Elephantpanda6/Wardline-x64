@@ -342,14 +342,39 @@ class WardlineClient:
             return bytes(chunks)
 
         pipe_fh = None
+        wait_named_pipe = None
+        if os.name == "nt" and self.pipe_name.startswith(r"\\"):
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+            kernel32.WaitNamedPipeW.restype = ctypes.c_int
+            wait_named_pipe = kernel32.WaitNamedPipeW
+
         for attempt in range(140):
             try:
                 pipe_fh = open(self.pipe_name, "r+b", buffering=0)
                 break
             except OSError as exc:
-                is_busy = getattr(exc, "winerror", None) == ERROR_PIPE_BUSY or exc.errno == errno.EBUSY
+                # On Windows, UCRT maps Win32 ERROR_PIPE_BUSY (231) to errno.EINVAL (22)
+                # with exc.winerror == None when opening a single-instance named pipe
+                # during DisconnectNamedPipe -> ConnectNamedPipe turnaround.
+                winerr = getattr(exc, "winerror", None)
+                is_busy = (
+                    winerr == ERROR_PIPE_BUSY
+                    or exc.errno == errno.EBUSY
+                    or (
+                        os.name == "nt"
+                        and self.pipe_name.startswith(r"\\")
+                        and exc.errno == errno.EINVAL
+                    )
+                )
                 if is_busy and attempt < 139:
-                    time.sleep(0.25)
+                    if wait_named_pipe is not None:
+                        if not wait_named_pipe(self.pipe_name, 50):
+                            time.sleep(0.025)
+                    else:
+                        time.sleep(0.025)
                     continue
                 raise
 

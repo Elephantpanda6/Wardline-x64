@@ -8,7 +8,9 @@ fuzz_target!(|data: &[u8]| {
         let mut parts = raw.split('\0');
         let exe = parts.next().unwrap_or("");
         let args: Vec<String> = parts.map(ToOwned::to_owned).collect();
-        let _ = unwrap_command(exe, &args);
-        let _ = inspect_argv(exe, &args, false, false);
+        if let Ok(unwrapped) = unwrap_command(exe, &args) {
+            let _ = inspect_argv(&unwrapped, false);
+            let _ = inspect_argv(&unwrapped, true);
+        }
     }
 });

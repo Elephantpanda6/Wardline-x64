@@ -653,12 +653,41 @@ impl GuardEngine {
 
     fn remap_policy_into_escrow(&self, policy: &CompiledPolicy, shadow_dir: &Path) -> CompiledPolicy {
         let mut out = policy.clone();
+        let shadow_norm = normalize_host_lexical_path(&shadow_dir.to_string_lossy())
+            .unwrap_or_else(|_| shadow_dir.to_string_lossy().into_owned());
         for root in &mut out.read_roots {
             *root = self.remap_path_into_escrow(root, shadow_dir);
         }
-        for root in &mut out.write_roots {
-            *root = self.remap_path_into_escrow(root, shadow_dir);
+        out.write_roots = out
+            .write_roots
+            .into_iter()
+            .filter_map(|root| {
+                let remapped = self.remap_path_into_escrow(&root, shadow_dir);
+                let p = Path::new(&remapped);
+                if !p.is_absolute() || is_host_prefix_match(&remapped, &shadow_norm) {
+                    Some(remapped)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut extra_forbid = Vec::new();
+        for forbidden in &out.manifest.operator_forbid.paths {
+            let remapped = self.remap_path_into_escrow(forbidden, shadow_dir);
+            if remapped != *forbidden {
+                extra_forbid.push(remapped);
+            }
         }
+        out.manifest.operator_forbid.paths.extend(extra_forbid);
+        let mut extra_denied = Vec::new();
+        for denied in &out.denied_prefixes_raw_lc {
+            let remapped = self.remap_path_into_escrow(denied, shadow_dir);
+            let remapped_lc = remapped.to_ascii_lowercase();
+            if remapped_lc != *denied {
+                extra_denied.push(remapped_lc);
+            }
+        }
+        out.denied_prefixes_raw_lc.extend(extra_denied);
         out
     }
 

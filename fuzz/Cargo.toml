@@ -54,3 +54,8 @@ doc = false
 name = "fuzz_mcp_jsonrpc"
 path = "fuzz_targets/fuzz_mcp_jsonrpc.rs"
 doc = false
+
+[[bin]]
+name = "fuzz_pe_och_handles"
+path = "fuzz_targets/fuzz_pe_och_handles.rs"
+doc = false

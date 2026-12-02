@@ -150,33 +150,48 @@ pub(crate) fn check_denied_prefixes(
     candidate: &str,
 ) -> Result<(), BrokerError> {
     let cand_lc = candidate.to_ascii_lowercase();
-    for denied in &policy.denied_prefixes_raw_lc {
-        if matches_denied_prefix(&cand_lc, denied) {
+    let check_entry = |raw_entry: &str, label: &str| -> Result<(), BrokerError> {
+        let entry_norm = normalize_host_lexical_path(raw_entry)
+            .unwrap_or_else(|_| raw_entry.to_string());
+        let entry_lc = entry_norm.to_ascii_lowercase();
+        let raw_lc = raw_entry.to_ascii_lowercase();
+        if matches_denied_prefix(&cand_lc, &raw_lc)
+            || matches_denied_prefix(&cand_lc, &entry_lc)
+            || is_host_prefix_match(candidate, &entry_norm)
+        {
             return Err(BrokerError::Denied(format!(
-                "path hits denied prefix '{denied}'"
+                "path hits {label} '{raw_entry}'"
             )));
         }
-        if !denied.contains(':') && !denied.starts_with('\\') && !denied.starts_with('/') {
-            let joined = base_dir.join(denied);
+        if !raw_entry.contains(':') && !raw_entry.starts_with('\\') && !raw_entry.starts_with('/') {
+            let joined = base_dir.join(raw_entry);
             if let Ok(anchored) = normalize_host_lexical_path(&joined.to_string_lossy()) {
                 if is_host_prefix_match(candidate, &anchored) {
                     return Err(BrokerError::Denied(format!(
-                        "path hits denied prefix '{denied}'"
+                        "path hits {label} '{raw_entry}'"
                     )));
                 }
             }
             if let Ok(canon_base) = canonicalize_existing_path_no_follow(base_dir) {
                 if let Ok(anchored_canon) =
-                    normalize_host_lexical_path(&canon_base.join(denied).to_string_lossy())
+                    normalize_host_lexical_path(&canon_base.join(raw_entry).to_string_lossy())
                 {
                     if is_host_prefix_match(candidate, &anchored_canon) {
                         return Err(BrokerError::Denied(format!(
-                            "path hits denied prefix '{denied}'"
+                            "path hits {label} '{raw_entry}'"
                         )));
                     }
                 }
             }
         }
+        Ok(())
+    };
+
+    for forbidden in &policy.manifest.operator_forbid.paths {
+        check_entry(forbidden, "operator_forbid path")?;
+    }
+    for denied in &policy.denied_prefixes_raw_lc {
+        check_entry(denied, "denied prefix")?;
     }
     Ok(())
 }
@@ -388,6 +403,24 @@ pub fn broker_write_with_provenance(
     } else if policy.manifest.approvals.require_on_write {
         Decision::RequireApproval {
             reason: "manifest requires explicit approval for filesystem writes".into(),
+            scope_key: format!("fs_write:{}", canonical_target.to_ascii_lowercase()),
+        }
+    } else if let Some(rule) = policy.manifest.approvals.require_for.iter().find(|r| {
+        (r.action.eq_ignore_ascii_case("fs_write") || r.action.eq_ignore_ascii_case("fs.write"))
+            && (r.paths.is_empty()
+                || r.paths.iter().any(|p| {
+                    let norm_p = normalize_host_lexical_path(p).unwrap_or_else(|_| p.clone());
+                    is_host_prefix_match(&canonical_target, &norm_p)
+                        || normalize_host_lexical_path(&base_dir.join(p).to_string_lossy())
+                            .map(|a| is_host_prefix_match(&canonical_target, &a))
+                            .unwrap_or(false)
+                }))
+    }) {
+        Decision::RequireApproval {
+            reason: rule
+                .reason
+                .clone()
+                .unwrap_or_else(|| "policy approval rule requires approval for filesystem write".into()),
             scope_key: format!("fs_write:{}", canonical_target.to_ascii_lowercase()),
         }
     } else {
