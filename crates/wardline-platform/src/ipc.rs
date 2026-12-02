@@ -667,6 +667,7 @@ mod tests {
         wire.extend_from_slice(b"ping");
         let reply = client.exchange_framed(&wire, 4096).unwrap();
         assert_eq!(reply, b"ping");
+        drop(client);
 
         handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
