@@ -101,10 +101,15 @@ fn buildSeatbeltProfile(
     }
     try buf.appendSlice(
         px.alloc,
-        "(deny mach-lookup)\n" ++
-            "(allow mach-lookup (global-name \"com.apple.system.logger\") (global-name \"com.apple.system.notification_center\") (global-name \"com.apple.cfprefsd.daemon\"))\n" ++
-            "(deny ipc-posix-shm*)\n" ++
-            "(deny iokit-open)\n" ++
+        "(deny mach-lookup\n" ++
+            "  (global-name \"com.apple.SecurityServer\")\n" ++
+            "  (global-name \"com.apple.securityd\")\n" ++
+            "  (global-name \"com.apple.authd\")\n" ++
+            "  (global-name \"com.apple.pasteboard.1\")\n" ++
+            "  (global-name \"com.apple.coreservices.appleevents\")\n" ++
+            "  (global-name \"com.apple.windowserver.active\")\n" ++
+            "  (global-name \"com.apple.tccd\")\n" ++
+            "  (global-name \"com.apple.tccd.system\"))\n" ++
             "(deny sysctl-write)\n",
     );
 
@@ -358,14 +363,15 @@ export fn wl_harden_current_process_dacl(out_win32_err: ?*u32) callconv(.c) u32 
     return px.hardenProcessCommon(e);
 }
 
-test "Seatbelt SBPL profile denies mach-lookup, posix-shm, iokit, sysctl-write, and network" {
+test "Seatbelt SBPL profile denies sensitive mach-lookup services, sysctl-write, and network" {
     const prof = try buildSeatbeltProfile("/usr/bin/true", "/tmp/ro", "/tmp/rw", true);
     defer px.alloc.free(prof);
     try std.testing.expect(std.mem.indexOf(u8, prof, "(deny network*)") != null);
     try std.testing.expect(std.mem.indexOf(u8, prof, "(deny process-fork)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prof, "(deny mach-lookup)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.system.logger") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prof, "(deny ipc-posix-shm*)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prof, "(deny iokit-open)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "(deny mach-lookup") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.SecurityServer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.pasteboard.1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.coreservices.appleevents") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "com.apple.tccd") != null);
     try std.testing.expect(std.mem.indexOf(u8, prof, "(deny sysctl-write)") != null);
 }
