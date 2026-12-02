@@ -625,13 +625,14 @@ mod tests {
 
     #[test]
     fn uds_server_sets_0600_mode_and_authenticates_same_uid_peer() {
-        let dir = std::env::temp_dir().join(format!(
-            "wardline_ipc_test_{}_{}",
+        let short_id = (uuid::Uuid::new_v4().as_u128() & 0xffff_ffff) as u32;
+        let dir = std::path::PathBuf::from("/tmp").join(format!(
+            "wl_ipc_{}_{:08x}",
             std::process::id(),
-            uuid::Uuid::new_v4()
+            short_id
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("guard.sock");
+        let sock = dir.join("g.sock");
         let sock_str = sock.to_string_lossy().into_owned();
 
         let stop = Arc::new(AtomicBool::new(false));
